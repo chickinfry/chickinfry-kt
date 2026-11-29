@@ -1,8 +1,13 @@
 package com.chickinfry
 
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
@@ -54,6 +59,14 @@ private const val MAX_RESPONSE_BYTES = 1024 * 1024
 private val operationPattern = Regex("[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*")
 private val errorPattern = Regex("[a-z_]+")
 private val jsonMediaType = "application/json".toMediaType()
+
+private fun IOException.endedBeforeHttpStatus(): Boolean {
+    val eof = cause as? EOFException ?: return false
+    // Pinned Okio reports zero buffered bytes this way; OkHttp also wraps EOF from incomplete headers.
+    if (eof.message != "\\n not found: limit=0 content=…") return false
+    val caller = eof.stackTrace.dropWhile { it.className != "okhttp3.internal.http1.HeadersReader" }.getOrNull(1)
+    return caller?.className == "okhttp3.internal.http1.Http1ExchangeCodec" && caller.methodName == "readResponseHeaders"
+}
 
 private val pinnedBufferLibraries by lazy {
     pinnedJar(OkHttpClient::class.java, "4039527bd1f2e40b66e20b0e52c689cf56074b938ea02678141495f5160f1047") &&
@@ -135,8 +148,36 @@ class HttpTransport private constructor(
     override suspend fun <T> invokePublic(operation: String, input: JsonObject, decode: (JsonObject) -> T): T =
         invoke(operation, input, decode, publicOperation = true)
 
+    internal suspend fun <T> invokeRead(
+        operation: String, input: JsonObject, revision: String, publicOperation: Boolean,
+        fields: ReadFields, decode: (JsonObject, ReadMetadata) -> T,
+    ): T {
+        val device = sessionStore as? DeviceStore
+        var ticket: DeviceSession? = null
+        var wire: JsonObject? = null
+        val decodeOnline: (JsonObject) -> T = { value ->
+            decode(value, ReadMetadata()).also { wire = value }
+        }
+        val result = try {
+            invoke(operation, input, decodeOnline, publicOperation) { ticket = it }
+        } catch (failure: ClientError) {
+            val session = ticket
+            if (!failure.connectionLost || device == null || session == null) throw failure
+            return device.restoreRead(session, readKey(session, operation, input, revision), decode)
+        }
+        val session = ticket
+        if (device == null || session == null) return result
+        val projected = fields.project(checkNotNull(wire))
+        val storedAt = device.storeRead(session, readKey(session, operation, input, revision), projected)
+        return decode(projected, ReadMetadata(storedAt = storedAt))
+    }
+
+    private fun readKey(session: DeviceSession, operation: String, input: JsonObject, revision: String): String =
+        digest(session.credentials.userId, operation, revision, canonicalInput(input).toString())
+
     private suspend fun <T> invoke(
         operation: String, input: JsonObject, decode: (JsonObject) -> T, publicOperation: Boolean,
+        selectedSession: ((DeviceSession?) -> Unit)? = null,
     ): T {
         val sessionObservation = currentCoroutineContext()[SessionObservation]
         val callObservation = currentCoroutineContext()[CallObservation]
@@ -158,7 +199,7 @@ class HttpTransport private constructor(
                 if (name == operation) output = Result.success(response.decode(decode))
             }
             val result = sessionStore?.let { store ->
-                invokeSession(store, operation, publicOperation, bytes, client.callTimeoutMillis.toLong(), sessionObservation, callObservation) {
+                invokeSession(store, operation, publicOperation, bytes, client.callTimeoutMillis.toLong(), sessionObservation, callObservation, selectedSession) {
                         name, body, token, exchange -> send(name, body, token, callObservation, exchange) { validate(name, it) }
                 }
             } ?: send(operation, bytes, bearer, callObservation) { validate(operation, it) }
@@ -204,6 +245,7 @@ class HttpTransport private constructor(
         val readerClaimed = AtomicBoolean()
         val outcomeUnknown = AtomicReference<Boolean?>(false)
         val status = AtomicInteger()
+        val receivedHeaders = AtomicBoolean()
         var directLoopback = false
         val pinnedBuffers = observation != null && client.socketFactory === javax.net.SocketFactory.getDefault() && pinnedBufferLibraries
         fun outcome(value: Boolean?) {
@@ -231,6 +273,7 @@ class HttpTransport private constructor(
                     transmission?.sent?.complete(Unit)
                 }
             }
+            override fun responseHeadersStart(call: Call) { receivedHeaders.set(true) }
             override fun responseHeadersEnd(call: Call, response: Response) {
                 outcome(true)
                 status.set(response.code)
@@ -260,7 +303,11 @@ class HttpTransport private constructor(
                                     cancel()
                                     continuation.resumeWithException(
                                         ClientError(code,
-                                            status.get().takeIf { it != 0 }, outcomeUnknown.get() != false))
+                                            status.get().takeIf { it != 0 }, outcomeUnknown.get() != false).also { failure ->
+                                        failure.connectionLost = code == "unavailable" && failure.status == null &&
+                                            (e is ConnectException || e is NoRouteToHostException || e is UnknownHostException ||
+                                                e is SocketException || (!receivedHeaders.get() && e.endedBeforeHttpStatus()))
+                                    })
                                 }
                             } finally {
                                 finished.complete(Unit)

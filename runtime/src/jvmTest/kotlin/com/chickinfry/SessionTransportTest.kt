@@ -3,10 +3,15 @@ package com.chickinfry
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,6 +19,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.junit.jupiter.api.io.TempDir
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -21,12 +27,296 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 class SessionTransportTest {
+    @Test
+    fun offlineReadHandlesHeaderEofButKeepsInvalidResponseFailure(@TempDir directory: Path) = runBlocking {
+        val disconnect = AtomicBoolean()
+        SessionPeer { exchange ->
+            when {
+                !disconnect.get() -> exchange.respond("""{"items":[]}""")
+                exchange.requestURI.path == "/probe.invalid" -> exchange.respond("{")
+                else -> {
+                    exchange.requestBody.readBytes()
+                    exchange.close()
+                }
+            }
+        }.use { peer ->
+            val device = DeviceStore(peer.origin, "project", "development", directory.resolve("device"))
+            val session = credentials('a').copy(expiresAt = Instant.now().plusSeconds(600).toString())
+            assertTrue(device.compareAndSet(null, session))
+            val transport = HttpTransport(peer.origin).withSession(device)
+            suspend fun read(operation: String) = transport.invokeOfflineRead(
+                operation, empty, "revision", false, ReadFields(mapOf("items" to null)),
+            ) { json, metadata -> json to metadata }
+            try {
+                val (online, metadata) = read("probe.list")
+                read("probe.invalid")
+                disconnect.set(true)
+                assertEquals(online to metadata.copy(fromCache = true), read("probe.list"))
+                val disabled = assertFailsWith<ClientError> {
+                    transport.invokeOfflineDisabled("probe.buy", empty, false) { it }
+                }
+                assertEquals("offline_unavailable", disabled.code)
+                assertTrue(disabled.outcomeUnknown)
+                val invalid = assertFailsWith<ClientError> { read("probe.invalid") }
+                assertEquals("internal", invalid.code)
+                assertEquals(200, invalid.status)
+            } finally { transport.close() }
+        }
+    }
+
+    @Test
+    fun deviceLogoutRevokesExpiredSessionWithoutRestoringIt(@TempDir directory: Path) = runBlocking {
+        val now = Instant.now()
+        val original = credentials('a').copy(expiresAt = now.minusSeconds(60).toString(), refreshExpiresAt = now.plusSeconds(600).toString())
+        val rotated = credentials('c').copy(expiresAt = now.plusSeconds(600).toString(), refreshExpiresAt = original.refreshExpiresAt)
+        val newLogin = credentials('e').copy(userId = "other-user", sessionId = "other-session")
+        for (alreadyRefreshing in listOf(false, true)) {
+            val refreshEntered = CountDownLatch(1)
+            val releaseRefresh = CountDownLatch(1)
+            val logoutEntered = CountDownLatch(1)
+            val refreshes = AtomicInteger()
+            val revocations = AtomicInteger()
+            val operations = AtomicInteger()
+            SessionPeer { exchange ->
+                val authorization = exchange.requestHeaders.getFirst("Authorization")
+                when (exchange.requestURI.path) {
+                    "/auth.refresh" -> {
+                        refreshes.incrementAndGet()
+                        assertEquals(refreshInput(original), Json.parseToJsonElement(exchange.requestBody.readBytes().toString(Charsets.UTF_8)))
+                        refreshEntered.countDown()
+                        check(releaseRefresh.await(5, TimeUnit.SECONDS))
+                        exchange.respond(wire(rotated).toString())
+                    }
+                    "/auth.logout" -> if (authorization == "Bearer ${rotated.accessToken}") {
+                        revocations.incrementAndGet()
+                        exchange.respond("{}")
+                    } else {
+                        assertEquals("Bearer ${original.accessToken}", authorization)
+                        logoutEntered.countDown()
+                        exchange.respond("""{"error":"invalid_token"}""", 401)
+                    }
+                    "/auth.signin" -> {
+                        assertNull(authorization)
+                        exchange.respond(wire(newLogin).toString())
+                    }
+                    else -> {
+                        operations.incrementAndGet()
+                        exchange.respond("""{"error":"invalid_token"}""", 401)
+                    }
+                }
+            }.use { peer ->
+                val device = DeviceStore(peer.origin, "project", "development", directory.resolve("device"))
+                assertTrue(device.compareAndSet(null, original))
+                val transport = HttpTransport(peer.origin).withSession(device)
+                try {
+                    val pending = if (alreadyRefreshing) async {
+                        assertFailsWith<ClientError> { transport.invoke("probe.list", empty) { it } }
+                    } else null
+                    if (alreadyRefreshing) awaitLatch(refreshEntered)
+                    val logout = async { transport.invoke("auth.logout", empty) { it } }
+                    awaitLatch(logoutEntered)
+                    assertNull(device.read())
+                    if (alreadyRefreshing) transport.invokePublic("auth.signin", empty) { it }
+                    releaseRefresh.countDown()
+                    assertEquals(empty, logout.await())
+                    assertEquals(1, refreshes.get())
+                    assertEquals(1, revocations.get())
+                    assertEquals(if (alreadyRefreshing) "unauthenticated" else null, pending?.await()?.code)
+                    assertEquals(if (alreadyRefreshing) 1 else 0, operations.get())
+                    assertEquals(if (alreadyRefreshing) newLogin else null, device.read())
+                } finally {
+                    releaseRefresh.countDown()
+                    transport.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun offlineReadKeepsEmptyResultAndTimestampAcrossTransportRestart(@TempDir directory: Path) = runBlocking {
+        val session = credentials('a').copy(expiresAt = Instant.now().plusSeconds(600).toString())
+        val scope = directory.resolve("device")
+        lateinit var origin: String
+        lateinit var otherOrigin: String
+        lateinit var storedAt: String
+        fun device(project: String = "project", environment: String = "development", address: String = origin) =
+            DeviceStore(address, project, environment, scope)
+        suspend fun read(
+            transport: Transport, input: JsonObject = empty, operation: String = "probe.list", revision: String = "revision",
+        ) = transport.invokeOfflineRead(
+            operation, input, revision, false, ReadFields(mapOf("items" to null)),
+        ) { json, metadata -> json to metadata }
+        SessionPeer { it.respond("""{"items":[],"extra":"discard"}""") }.use { peer ->
+            origin = peer.origin
+            otherOrigin = SessionPeer { error("The second origin should be disconnected.") }.use { it.origin }
+            val store = device()
+            assertTrue(store.compareAndSet(null, session))
+            val transport = HttpTransport(origin).withSession(store)
+            try {
+                val (_, metadata) = read(transport)
+                assertFalse(metadata.fromCache)
+                assertFalse(metadata.pending)
+                storedAt = checkNotNull(metadata.storedAt)
+                Instant.parse(storedAt)
+            } finally { transport.close() }
+        }
+        val restarted = HttpTransport(origin).withSession(device())
+        try {
+            val (response, metadata) = read(restarted)
+            assertEquals("""{"items":[]}""", response.toString())
+            assertEquals(ReadMetadata(true, false, storedAt), metadata)
+            assertEquals("offline_cache_miss", assertFailsWith<ClientError> {
+                read(restarted, buildJsonObject { put("filter", "other") })
+            }.code)
+            for ((operation, revision) in listOf("probe.other" to "revision", "probe.list" to "new")) {
+                assertEquals("offline_cache_miss", assertFailsWith<ClientError> {
+                    read(restarted, operation = operation, revision = revision)
+                }.code)
+            }
+            for (other in listOf(device(project = "other"), device(environment = "other"), device(address = otherOrigin))) {
+                assertTrue(other.compareAndSet(null, session))
+                val otherClient = HttpTransport(other.origin).withSession(other)
+                try { assertEquals("offline_cache_miss", assertFailsWith<ClientError> { read(otherClient) }.code) }
+                finally { otherClient.close() }
+            }
+            val expired = session.copy(expiresAt = "2026-01-01T00:00:00Z")
+            assertTrue(device().compareAndSet(session, expired))
+            assertEquals("unauthenticated", assertFailsWith<ClientError> { read(restarted) }.code)
+            assertTrue(device().compareAndSet(expired, session))
+            val stateFile = deviceStateFile(scope, "project", "development", origin)
+            val state = Json.parseToJsonElement(Files.readAllBytes(stateFile).toString(Charsets.UTF_8)) as JsonObject
+            val future = Instant.now().plusSeconds(60).toEpochMilli()
+            Files.write(stateFile, JsonObject(state + ("observedAt" to JsonPrimitive(future))).toString().toByteArray())
+            val rolledBack = HttpTransport(origin).withSession(device())
+            try { assertEquals("unauthenticated", assertFailsWith<ClientError> { read(rolledBack) }.code) }
+            finally { rolledBack.close() }
+            assertTrue(device().compareAndSet(session, session.copy(userId = "other")))
+            assertEquals("offline_cache_miss", assertFailsWith<ClientError> { read(restarted) }.code)
+            assertEquals("offline_unavailable", assertFailsWith<ClientError> {
+                restarted.invokeOfflineDisabled("probe.buy", empty, false) { it }
+            }.code)
+            assertEquals("unavailable", assertFailsWith<ClientError> {
+                restarted.invoke("auth.logout", empty) { it }
+            }.code)
+            assertNull(device().read())
+        } finally { restarted.close() }
+    }
+
+    @Test
+    fun deviceLogoutRejectsLateReadAndFencesUnreadableStorage(@TempDir directory: Path) = runBlocking {
+        val responseStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val session = credentials('a').copy(expiresAt = Instant.now().plusSeconds(600).toString())
+        val scope = directory.resolve("device")
+        SessionPeer { exchange ->
+            if (exchange.requestURI.path == "/probe.list") {
+                responseStarted.countDown()
+                check(releaseResponse.await(5, TimeUnit.SECONDS))
+            }
+            exchange.respond("{}")
+        }.use { peer ->
+            val device = DeviceStore(peer.origin, "project", "development", scope)
+            assertTrue(device.compareAndSet(null, session))
+            val transport = HttpTransport(peer.origin).withSession(device)
+            try {
+                val late = async {
+                    assertFailsWith<ClientError> {
+                        transport.invokeOfflineRead("probe.list", empty, "revision", false, ReadFields(emptyMap())) { json, _ -> json }
+                    }
+                }
+                awaitLatch(responseStarted)
+                transport.invoke("auth.logout", empty) { it }
+                releaseResponse.countDown()
+                assertEquals("unauthenticated", late.await().code)
+                assertNull(device.read())
+
+                assertTrue(device.compareAndSet(null, session))
+                val file = deviceStateFile(scope, "project", "development", peer.origin)
+                Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"))
+                val failure = assertFailsWith<ClientError> { transport.invoke("auth.logout", empty) { it } }
+                assertEquals("offline_storage_error", failure.code)
+                assertEquals("permission", failure.reason)
+                assertFalse(Files.exists(file))
+                val restarted = DeviceStore(peer.origin, "project", "development", scope)
+                assertNull(restarted.read())
+                assertEquals("unauthenticated", assertFailsWith<ClientError> { transport.invoke("probe.list", empty) { it } }.code)
+                assertEquals(2, peer.requests.get())
+            } finally {
+                releaseResponse.countDown()
+                transport.close()
+            }
+        }
+    }
+
+    @Test
+    fun deviceRejectsCredentialsCopiedFromAnotherOrigin(@TempDir directory: Path) = runBlocking {
+        val scope = directory.resolve("device")
+        val firstOrigin = "https://first.example"
+        val secondOrigin = "https://second.example"
+        val first = DeviceStore(firstOrigin, "project", "development", scope)
+        val second = DeviceStore(secondOrigin, "project", "development", scope)
+        assertTrue(first.compareAndSet(null, credentials('a')))
+        assertTrue(second.compareAndSet(null, credentials('c')))
+        val source = deviceStateFile(scope, "project", "development", firstOrigin)
+        val destination = deviceStateFile(scope, "project", "development", secondOrigin)
+        Files.write(destination, Files.readAllBytes(source))
+        val failure = assertFailsWith<ClientError> { second.read() }
+        assertEquals("offline_storage_error", failure.code)
+        assertEquals("corrupt", failure.reason)
+    }
+
+    @Test
+    fun deviceRefreshRejectsAChangedUser(@TempDir directory: Path) = runBlocking {
+        val first = credentials('a').copy(expiresAt = Instant.now().plusSeconds(600).toString())
+        val different = credentials('c').copy(userId = "different-user")
+        SessionPeer { exchange ->
+            if (exchange.requestURI.path == "/auth.refresh") exchange.respond(wire(different).toString())
+            else exchange.respond("""{"error":"invalid_token"}""", 401)
+        }.use { peer ->
+            val device = DeviceStore(peer.origin, "project", "development", directory.resolve("device"))
+            assertTrue(device.compareAndSet(null, first))
+            val transport = HttpTransport(peer.origin).withSession(device)
+            try {
+                val rejected = assertFailsWith<ClientError> {
+                    transport.invokeOfflineRead("probe.list", empty, "revision", false, ReadFields(emptyMap())) { json, _ -> json }
+                }
+                assertEquals("unauthenticated", rejected.code)
+                assertNull(device.read())
+                assertEquals(2, peer.requests.get())
+            } finally { transport.close() }
+        }
+    }
+
+    @Test
+    fun deviceReportsCapacityAndCorruption(@TempDir directory: Path) = runBlocking {
+        val session = credentials('a').copy(expiresAt = Instant.now().plusSeconds(600).toString())
+        val origin = "https://example.com"
+        val scope = directory.resolve("device")
+        val device = DeviceStore(origin, "project", "development", scope)
+        assertTrue(device.compareAndSet(null, session))
+        val ticket = checkNotNull(device.session())
+        val large = buildJsonObject { put("value", "x".repeat(2 * 1024 * 1024)) }
+        val full = assertFailsWith<ClientError> { device.storeRead(ticket, "result", large) }
+        assertEquals("offline_storage_error", full.code)
+        assertEquals("capacity", full.reason)
+        assertEquals("offline_cache_miss", assertFailsWith<ClientError> {
+            device.restoreRead(ticket, "result") { json, _ -> json }
+        }.code)
+        val file = deviceStateFile(scope, "project", "development", origin)
+        Files.write(file, byteArrayOf(0x7b))
+        val corrupt = assertFailsWith<ClientError> { device.read() }
+        assertEquals("offline_storage_error", corrupt.code)
+        assertEquals("corrupt", corrupt.reason)
+        assertEquals("{", Files.readAllBytes(file).toString(Charsets.UTF_8))
+    }
+
     @Test
     fun loginStorageBearerCopiesLogoutAndRevision() = runBlocking {
         val headers = mutableListOf<String?>()
@@ -748,6 +1038,9 @@ class SessionTransportTest {
         }
     }
 }
+
+private fun deviceStateFile(directory: Path, project: String, environment: String, origin: String): Path =
+    directory.resolve(digest(origin, project, environment) + ".json")
 
 private val empty = JsonObject(emptyMap())
 private fun credentials(seed: Char) = SessionCredentials(seed.toString().repeat(43), (seed + 1).toString().repeat(43),

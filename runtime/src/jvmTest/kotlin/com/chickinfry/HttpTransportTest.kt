@@ -374,6 +374,20 @@ class HttpTransportTest {
     }
 
     @Test
+    fun incompleteHttpRejectionDoesNotBecomeAnOfflineError() = runBlocking {
+        RawPeer("HTTP/1.1 401 Unauthorized\r\n", byteArrayOf()).use { peer ->
+            val transport = HttpTransport(peer.origin)
+            try {
+                val failure = assertFailsWith<ClientError> {
+                    transport.invokeOfflineDisabled("probe.echo", emptyInput, true, ::requiredValue)
+                }
+                assertEquals("unavailable", failure.code)
+                assertEquals(1, peer.requests.get())
+            } finally { transport.close() }
+        }
+    }
+
+    @Test
     fun everyRedirectStopsAtHeadersWithoutReadingOrFollowing() = runBlocking {
         for (status in listOf(301, 302, 303, 307, 308)) {
             for (chunked in listOf(false, true)) {

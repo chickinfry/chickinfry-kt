@@ -66,8 +66,51 @@ request is never replayed using that newer login.
 Sharing persistence through different store objects, across processes, or across
 separate runtime classloaders does not coordinate refresh. Suspension is kept in
 memory while the store object lives and is not restored after process restart.
-Persistent implementations need their own policy for that boundary; this runtime
-does not provide a recovery command or a disk/Keystore implementation.
+Persistent implementations need their own policy for that boundary. The JVM
+device store coordinates file updates across processes. Share one store instance
+for refresh coordination within a process.
+
+## Offline reads on JVM
+
+Attach a `DeviceStore` to the existing session transport for one app installation,
+project, and environment:
+
+```kotlin
+import com.chickinfry.DeviceStore
+import com.chickinfry.HttpTransport
+
+val store = DeviceStore(origin, projectId, environment, appPrivateDirectory)
+val client = createClient(HttpTransport(origin).withSession(store))
+```
+
+Use the same values after the app restarts. The directory is a `java.nio.file.Path`
+for a private local POSIX directory. Its parent must already exist. The SDK
+creates owner-only files and checks their permissions. The directory contains
+session credentials and app data. Choose a device-local location under your app's
+control and exclude it from shared storage, source control, and backups.
+
+Generated reads declared with `method: GET` save validated results for the same
+origin, project, environment, signed-in user, input, and generated contract. The
+same typed read method returns the stored result during a connection failure
+before an HTTP response. Check `result.metadata.fromCache` for the source and
+`result.metadata.storedAt` for the UTC time it was stored. Reads always have
+`metadata.pending == false`. Calls without a device session use the ordinary
+online transport and have no storage timestamp. Stored results expire at the
+last verified access credential's expiry. A server rejection or malformed
+response is returned as an error.
+
+`offline_cache_miss` means the device has no matching result.
+`offline_unavailable` means the connection failed on an operation declared with
+`offline: false`. Before retrying a write, check `ClientError.outcomeUnknown`.
+If it is true, the server may already have applied the request.
+`offline_storage_error` reports a device storage failure with a `reason` of
+`capacity`, `corrupt`, `permission`, or `unavailable`.
+`auth.logout` clears the local session and saved results before attempting server
+logout. If the server rejects an expired access token, the SDK refreshes once
+and uses the new credentials only to revoke that server session. A remote
+failure can leave the server session active after local cleanup.
+If device storage is unreadable, the SDK reports the local error. It needs a
+readable session credential to revoke the server session.
 
 ## Transport failures and timeout
 

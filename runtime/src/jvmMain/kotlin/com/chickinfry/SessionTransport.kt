@@ -43,6 +43,14 @@ internal class WireResponse(val json: JsonObject, val status: Int) {
             string("user_id"), string("session_id"))
     }
 
+    fun rotatedDeviceCredentials(expected: SessionCredentials?): SessionCredentials {
+        val replacement = credentials()
+        if (expected?.userId != replacement.userId || expected.sessionId != replacement.sessionId) {
+            throw ClientError("unauthenticated", status, outcomeUnknown = true)
+        }
+        return replacement
+    }
+
     fun signedInCredentials(operation: String): SessionCredentials? = when {
         operation == "auth.signin" -> credentials()
         operation == "auth.signup" && ("access_token" in json || "refresh_token" in json) -> credentials()
@@ -54,6 +62,7 @@ internal class WireResponse(val json: JsonObject, val status: Int) {
 
 private class RefreshFlight {
     val result = CompletableDeferred<WireResponse>()
+    val received = CompletableDeferred<WireResponse>()
     val sent = CompletableDeferred<Unit>()
     var metadata: CallObservation.ResultMetadata? = null
     lateinit var worker: Job
@@ -83,26 +92,75 @@ internal suspend fun invokeSession(
     timeoutMillis: Long,
     observation: SessionObservation?,
     callObservation: CallObservation?,
+    selectedSession: ((DeviceSession?) -> Unit)?,
     send: suspend (String, ByteArray, String?, (CallObservation.Exchange?) -> Unit) -> WireResponse,
 ): WireResponse {
+    suspend fun selectedSend(token: String?, name: String = operation, body: ByteArray = bytes): WireResponse {
+        var exchange: CallObservation.Exchange? = null
+        try { return send(name, body, token) { exchange = it } }
+        finally { callObservation?.select(exchange) }
+    }
     val state = coordination(store)
+    if (store is DeviceStore && operation == "auth.logout") {
+        var removed: SessionCredentials? = null
+        var localFailure: ClientError? = null
+        val pending = state.mutex.withLock {
+            try { store.logout { removed = it } }
+            catch (failure: ClientError) { localFailure = failure }
+            removed?.let { state.flights[it.refreshToken] }
+        }
+        val session = removed
+        if (session == null) {
+            localFailure?.let { throw it }
+            if (!publicOperation) throw ClientError("unauthenticated")
+        }
+        val response = try {
+            try { selectedSend(session?.accessToken) }
+            catch (failure: OperationError) {
+                if (session == null || failure.code != "invalid_token" || failure.status != 401) throw failure
+                try {
+                    // Use the rotation only for revocation after removing the local session.
+                    val refreshed = if (pending != null) {
+                        try { pending.received.await() }
+                        catch (error: Throwable) {
+                            callObservation?.selectResult(pending.metadata)
+                            throw error
+                        }
+                    } else {
+                        if (state.mutex.withLock { session.refreshToken in state.suspended }) throw failure
+                        selectedSend(session.accessToken, "auth.refresh", refreshBody(session))
+                    }
+                    selectedSend(refreshed.rotatedDeviceCredentials(session).accessToken)
+                } catch (error: ClientError) {
+                    error.connectionLost = false
+                    throw error
+                }
+            }
+        } catch (remote: CancellationException) {
+            throw remote
+        } catch (remote: Exception) {
+            val local = localFailure ?: throw remote
+            local.addSuppressed(remote)
+            throw local
+        }
+        localFailure?.let { throw it }
+        return response
+    }
     val expected = state.mutex.withLock {
-        val current = readSession(store)
+        val device = store as? DeviceStore
+        val ticket = device?.session()
+        val current = if (device == null) readSession(store) else ticket?.credentials
         if (current == null) {
             if (state.uncertainClear != null) throw ClientError("unauthenticated")
         } else {
             if (current.refreshToken in state.suspended) throw ClientError("unauthenticated")
             state.uncertainClear = null
         }
+        selectedSession?.invoke(ticket)
         current
     }
     if (expected == null && (!publicOperation || operation == "auth.refresh")) throw ClientError("unauthenticated")
 
-    suspend fun selectedSend(token: String?): WireResponse {
-        var exchange: CallObservation.Exchange? = null
-        try { return send(operation, bytes, token) { exchange = it } }
-        finally { callObservation?.select(exchange) }
-    }
     if (operation == "auth.refresh") {
         // Explicit refresh shares the single-consumption path with automatic refresh of the same credentials.
         // The sharing key is read from the body actually sent, not from the caller-mutable input object.
@@ -123,11 +181,16 @@ internal suspend fun invokeSession(
             throw failure
         }
         observation?.point?.invoke(SessionPoint("both-originals-rejected", operation, expected))
-        val refreshBytes = buildJsonObject { put("refresh_token", expected.refreshToken) }
-            .toString().toByteArray(Charsets.UTF_8)
-        val refreshed = refresh(store, state, expected, expected.refreshToken, refreshBytes, timeoutMillis, observation, callObservation, send)
-        used = refreshed.credentials()
-        selectedSend(used.accessToken)
+        try {
+            val refreshed = refresh(store, state, expected, expected.refreshToken, refreshBody(expected),
+                timeoutMillis, observation, callObservation, send)
+            used = refreshed.credentials()
+            selectedSend(used.accessToken)
+        } catch (failure: ClientError) {
+            // The original received a server rejection before this failure.
+            failure.connectionLost = false
+            throw failure
+        }
     } catch (failure: Throwable) {
         callObservation?.select(exchange)
         throw failure
@@ -138,6 +201,9 @@ internal suspend fun invokeSession(
     if (operation == "auth.logout") clear(store, used, observation, response.status)
     return response
 }
+
+private fun refreshBody(session: SessionCredentials): ByteArray =
+    buildJsonObject { put("refresh_token", session.refreshToken) }.toString().toByteArray(Charsets.UTF_8)
 
 private suspend fun refresh(
     store: SessionStore,
@@ -172,7 +238,9 @@ private suspend fun refresh(
                         else withContext(RefreshTransmission(created.sent)) { send("auth.refresh", bytes, expected?.accessToken) { exchange = it } }
                         status = result.status
                         val response = withTimeout(timeoutMillis - (System.nanoTime() - startedAt) / 1_000_000) {
-                            val replacement = result.credentials()
+                            val replacement = if (store is DeviceStore) {
+                                result.rotatedDeviceCredentials(expected).also { created.received.complete(result) }
+                            } else result.credentials()
                             if (!replace(store, expected, replacement, result.status)) {
                                 throw ClientError("unauthenticated")
                             }
@@ -216,6 +284,7 @@ private suspend fun refresh(
                                 error
                             }
                             created.metadata = exchange?.metadata()
+                            created.received.completeExceptionally(finalFailure)
                             created.result.completeExceptionally(finalFailure)
                             created.sent.completeExceptionally(finalFailure)
                         }
@@ -270,7 +339,8 @@ private suspend fun replace(
     store.compareAndSet(expected, replacement)
 } catch (failure: CancellationException) {
     throw failure
-} catch (_: Throwable) {
+} catch (failure: Throwable) {
+    if (store is DeviceStore && failure is ClientError) throw failure
     throw ClientError("failed_precondition", status, outcomeUnknown = true)
 }
 

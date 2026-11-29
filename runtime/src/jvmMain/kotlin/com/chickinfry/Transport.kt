@@ -20,4 +20,10 @@ class ClientError(
     val code: String,
     val status: Int? = null,
     val outcomeUnknown: Boolean = false,
-) : Exception("Client failed ($code${status?.let { ", HTTP $it" } ?: ""}).")
+) : Exception("Client failed ($code${status?.let { ", HTTP $it" } ?: ""}).") {
+    /** Device storage failure detail, when applicable. */
+    var reason: String? = null
+        internal set
+
+    internal var connectionLost: Boolean = false
+}
