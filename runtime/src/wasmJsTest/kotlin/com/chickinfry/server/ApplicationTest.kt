@@ -24,6 +24,18 @@ import kotlin.test.assertSame
 
 class ApplicationTest {
     @Test
+    fun verifiedSessionPreservesAuthenticationTime() {
+        val timestamp = "2026-11-29T10:00:00.000Z"
+        val cases = listOf("" to null, ",\"authenticatedAt\":null" to null, ",\"authenticatedAt\":\"$timestamp\"" to timestamp)
+        for ((field, expected) in cases) {
+            val frame = parseJsonObject("""{"version":1,"session":{"id":"s","user":{"id":"u","email":"u@example.test"}$field}}""")!!
+            val session = requireNotNull(requestSession(frame))
+            assertEquals("s", session.id)
+            assertEquals(expected, session.authenticatedAt)
+        }
+    }
+
+    @Test
     fun invalidLogLevelDropsTheRecord(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
         val context = Context(1.0, Request("POST", "/greeting.echo", RequestHeaders(buildJsonObject {})), buildJsonObject {})
         context.log("invalid", "private message")

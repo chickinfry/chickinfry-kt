@@ -6,7 +6,7 @@ import kotlin.js.JsString
 import kotlin.js.toJsString
 
 /** The current verified business session. */
-class Session internal constructor(val id: String, val user: SessionUser)
+class Session internal constructor(val id: String, val user: SessionUser, val authenticatedAt: String?)
 
 /** Public identity from the verified business session. */
 class SessionUser internal constructor(val id: String, val email: String)
@@ -31,8 +31,12 @@ internal fun requestSession(frame: JsonObject): Session? {
     if (isNull(frame, "session")) return null
     val session = hostObject(frame, "session".toJsString()) ?: invalidAuthFrame()
     val user = hostObject(session, "user".toJsString()) ?: invalidAuthFrame()
-    if (fieldCount(session) != 2 || fieldCount(user) != 2) invalidAuthFrame()
-    return Session(authString(session, "id"), SessionUser(authString(user, "id"), authString(user, "email")))
+    val hasAuthenticatedAt = hasField(session, "authenticatedAt")
+    if (fieldCount(session) != (if (hasAuthenticatedAt) 3 else 2) || fieldCount(user) != 2) invalidAuthFrame()
+    val authenticatedAt = if (hasAuthenticatedAt && !isNull(session, "authenticatedAt")) {
+        authString(session, "authenticatedAt")
+    } else null
+    return Session(authString(session, "id"), SessionUser(authString(user, "id"), authString(user, "email")), authenticatedAt)
 }
 
 internal fun authHookFrame(frame: JsonObject): Pair<String, AuthUser> {
