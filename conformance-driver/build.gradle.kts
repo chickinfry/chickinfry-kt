@@ -7,6 +7,16 @@ plugins {
     application
 }
 
+// Generated fixture SDKs pin the CLI's runtime coordinate, which need not match this build's
+// release version; the conformance fixtures always exercise this checkout's runtime.
+subprojects {
+    configurations.configureEach {
+        resolutionStrategy.dependencySubstitution {
+            substitute(module("com.chickinfry:chickinfry")).using(project(":runtime"))
+        }
+    }
+}
+
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_22) } }
 java { sourceCompatibility = JavaVersion.VERSION_22; targetCompatibility = JavaVersion.VERSION_22 }
 application {

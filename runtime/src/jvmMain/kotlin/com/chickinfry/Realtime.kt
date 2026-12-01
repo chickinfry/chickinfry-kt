@@ -113,6 +113,7 @@ private class Subscription(
     private var last = ""
     private var connectionsStarted = 0
     private var lossBudgets = 0
+    private var backoff = 500L
     private var renewalWatchers = 0
     private lateinit var worker: Job
 
@@ -320,6 +321,7 @@ private class Subscription(
                 }
                 current.prepared = true
                 firstReady = true
+                backoff = 500
                 deadline?.cancel()
                 deadline = null
                 ready.complete(Unit)
@@ -385,7 +387,6 @@ private class Subscription(
     }
 
     private suspend fun runConnections() {
-        var backoff = 500L
         while (currentCoroutineContext().isActive) {
             val address = try {
                 transport.invoke("realtime.ticket", buildJsonObject {}) { response ->
@@ -405,8 +406,7 @@ private class Subscription(
                     }.also { if (!it) stop(if (error is ClientError || error is OperationError) error else ClientError("internal")) }
                 }
                 if (!retry) return
-                delay(backoff)
-                backoff = (backoff * 2).coerceAtMost(5_000)
+                retryDelay()
                 continue
             }
             val current = synchronized(lock) {
@@ -426,10 +426,12 @@ private class Subscription(
                 current
             }
             current.closed.await()
-            delay(500)
-            backoff = 500
+            retryDelay()
         }
     }
+
+    private suspend fun retryDelay() =
+        delay(synchronized(lock) { backoff.also { backoff = (it * 2).coerceAtMost(5_000) } })
 
     private suspend fun renewSession(transport: HttpTransport) {
         if (!transport.hasRealtimeSession) return
