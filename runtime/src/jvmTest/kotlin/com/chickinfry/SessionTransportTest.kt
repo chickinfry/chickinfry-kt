@@ -392,15 +392,42 @@ class SessionTransportTest {
     }
 
     @Test
-    fun verificationSignupDoesNotRequireOrInstallCredentials() = runBlocking {
-        SessionPeer { exchange -> exchange.respond("""{"accepted":true,"attempt":"pending"}""", 201) }.use { peer ->
+    fun verificationSignupInstallsCredentialsOnlyAfterVerification() = runBlocking {
+        val now = Instant.now()
+        val verified = credentials('a').copy(
+            expiresAt = now.plusSeconds(600).toString(),
+            refreshExpiresAt = now.plusSeconds(1200).toString(),
+        )
+        SessionPeer { exchange ->
+            when (exchange.requestURI.path) {
+                "/auth.signup" -> exchange.respond("""{"accepted":true,"attempt":"pending"}""", 201)
+                "/auth.verify_email" -> {
+                    assertNull(exchange.requestHeaders.getFirst("Authorization"))
+                    exchange.respond(wire(verified).toString())
+                }
+                "/auth.session" -> {
+                    assertEquals("Bearer ${verified.accessToken}", exchange.requestHeaders.getFirst("Authorization"))
+                    exchange.respond("{}")
+                }
+                else -> error("Unexpected operation: ${exchange.requestURI.path}")
+            }
+        }.use { peer ->
             val transport = HttpTransport(peer.origin)
             val store = MemoryStore(peer.origin)
-            val response = transport.withSession(store).invokePublic("auth.signup", empty) { it }
-            assertEquals(JsonPrimitive(true), response["accepted"])
-            assertNull(store.read())
-            assertEquals(1, peer.requests.get())
-            transport.close()
+            val session = transport.withSession(store)
+            try {
+                val response = session.invokePublic("auth.signup", empty) { it }
+                assertEquals(JsonPrimitive(true), response["accepted"])
+                assertNull(store.read())
+                val verification = buildJsonObject {
+                    put("attempt", response.getValue("attempt"))
+                    put("code", "123456")
+                }
+                session.invokePublic("auth.verify_email", verification) { it }
+                assertEquals(verified, store.read())
+                session.invoke("auth.session", empty) { it }
+                assertEquals(3, peer.requests.get())
+            } finally { transport.close() }
         }
     }
 

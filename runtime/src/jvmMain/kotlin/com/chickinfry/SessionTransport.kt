@@ -52,7 +52,7 @@ internal class WireResponse(val json: JsonObject, val status: Int) {
     }
 
     fun signedInCredentials(operation: String): SessionCredentials? = when {
-        operation == "auth.signin" -> credentials()
+        operation == "auth.signin" || operation == "auth.verify_email" -> credentials()
         operation == "auth.signup" && ("access_token" in json || "refresh_token" in json) -> credentials()
         else -> null
     }
