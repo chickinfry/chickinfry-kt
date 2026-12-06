@@ -1,0 +1,6 @@
+project:
+  name: android-device-store
+generation:
+  server:
+    language: kotlin
+  clients: [kotlin]

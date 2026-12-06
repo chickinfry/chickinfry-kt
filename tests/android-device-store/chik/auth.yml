@@ -1,0 +1,5 @@
+auth:
+  methods: [email-password]
+  origins: [https://example.test]
+  email:
+    verification: off

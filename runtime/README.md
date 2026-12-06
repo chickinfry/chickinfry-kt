@@ -70,7 +70,7 @@ Persistent implementations need their own policy for that boundary. The JVM
 device store coordinates file updates across processes. Share one store instance
 for refresh coordination within a process.
 
-## Offline reads on JVM
+## Offline reads on desktop and server JVMs
 
 Attach a `DeviceStore` to the existing session transport for one app installation,
 project, and environment:
@@ -111,6 +111,22 @@ and uses the new credentials only to revoke that server session. A remote
 failure can leave the server session active after local cleanup.
 If device storage is unreadable, the SDK reports the local error. It needs a
 readable session credential to revoke the server session.
+
+### Android and other storage environments
+
+Persistent offline reads with `DeviceStore` are supported only on local POSIX
+JVM filesystems that meet its ownership, permissions, and file-operation
+requirements. Android app-private storage is outside this support scope. On
+the Android 14 emulator, attaching a store under `Context.noBackupFilesDir`
+returns `offline_storage_error` with reason `permission` before sign-in or
+any other network request. The app owns its private directory and Android
+manages the ancestors. [Emulator check](../tests/android-device-store/README.md)
+
+The SDK surfaces a storage error when it cannot attach a device store. Use
+`HttpTransport(origin).withSession(MemoryStore(origin))` for an online session
+without device persistence. Reads through that session have no cached result
+to restore after connectivity loss or process restart. A new process starts
+signed out and must sign in again before making protected calls.
 
 ## Transport failures and timeout
 

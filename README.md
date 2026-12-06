@@ -21,11 +21,12 @@ val store = MemoryStore(origin, credentials)
 val signedIn = transport.withSession(store)
 ```
 
-Call the suspending `withSession` function from a coroutine. It rejects a store
-without credentials before sending a request. Share the same store object between clients that share a session. The memory
-store does not persist credentials across process restarts. See the
-[runtime guide](runtime/README.md) for session behavior, custom stores, and
-Kotlin/Wasm server restrictions.
+Call the suspending `withSession` function from a coroutine. With an empty store,
+public operations such as sign-in can run and protected operations fail locally.
+Share the same store object between clients that share a session. A memory
+store loses its session when the process restarts. The
+[runtime guide](runtime/README.md) covers session behavior, the offline storage
+support boundary, and Kotlin/Wasm server restrictions.
 
 ## Build and test
 

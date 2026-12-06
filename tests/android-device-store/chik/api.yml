@@ -1,0 +1,7 @@
+services:
+  probe:
+    operations:
+      read:
+        method: GET
+        output:
+          value: {type: string}
