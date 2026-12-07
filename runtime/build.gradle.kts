@@ -1,3 +1,5 @@
+import java.net.HttpURLConnection
+import java.net.URI
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import org.gradle.api.attributes.java.TargetJvmVersion
@@ -125,4 +127,39 @@ publishing {
             url = uri(layout.buildDirectory.dir("staging-deploy"))
         }
     }
+}
+
+// Publication to Maven Central stops until the deployed control plane is at least the version in
+// required-control-plane.json. A missing or malformed value or a failed lookup also stops it.
+val requireControlPlane = tasks.register("requireControlPlane") {
+    val required = rootProject.layout.projectDirectory.file("required-control-plane.json").asFile
+    doLast {
+        val shape = Regex("""\s*\{\s*"version"\s*:\s*"(\d{1,9}(?:\.\d{1,9}){1,3})"\s*}\s*""")
+        fun numbered(document: String): List<Int> {
+            val match = shape.matchEntire(document) ?: throw GradleException("A control plane version must be numbers separated by dots.")
+            val parts = match.groupValues[1].split(".").map(String::toInt)
+            return parts + List(4 - parts.size) { 0 }
+        }
+        val minimum = numbered(required.readText())
+        val connection = URI("https://api.chickinfry.com/control_plane.version").toURL().openConnection() as HttpURLConnection
+        connection.requestMethod = "POST"
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 30_000
+        connection.readTimeout = 30_000
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        // Identify the caller: default library agents can be refused before the control plane.
+        connection.setRequestProperty("User-Agent", "chickinfry-release-gate")
+        connection.outputStream.use { it.write("{}".toByteArray()) }
+        if (connection.responseCode != 200) throw GradleException("The control plane version could not be confirmed; nothing was published.")
+        val deployed = numbered(connection.inputStream.use { it.readNBytes(4096).decodeToString() })
+        val difference = deployed.zip(minimum).firstOrNull { (a, b) -> a != b }
+        if (difference != null && difference.first < difference.second) {
+            throw GradleException("The deployed control plane is older than this release requires; nothing was published.")
+        }
+    }
+}
+
+tasks.matching { it.name.startsWith("publish") && it.name.contains("MavenCentral") }.configureEach {
+    dependsOn(requireControlPlane)
 }
