@@ -70,6 +70,7 @@ private class RefreshFlight {
 
 private class SessionCoordination {
     val mutex = Mutex()
+    var logoutGeneration = 0L
     val flights = mutableMapOf<String, RefreshFlight>()
     val suspended = mutableSetOf<String>()
     var uncertainClear: String? = null
@@ -105,6 +106,7 @@ internal suspend fun invokeSession(
         var removed: SessionCredentials? = null
         var localFailure: ClientError? = null
         val pending = state.mutex.withLock {
+            state.logoutGeneration++
             try { store.logout { removed = it } }
             catch (failure: ClientError) { localFailure = failure }
             removed?.let { state.flights[it.refreshToken] }
@@ -146,7 +148,8 @@ internal suspend fun invokeSession(
         localFailure?.let { throw it }
         return response
     }
-    val expected = state.mutex.withLock {
+    val (expected, logoutGeneration) = state.mutex.withLock {
+        if (operation == "auth.logout") state.logoutGeneration++
         val device = store as? DeviceStore
         val ticket = device?.session()
         val current = if (device == null) readSession(store) else ticket?.credentials
@@ -157,7 +160,7 @@ internal suspend fun invokeSession(
             state.uncertainClear = null
         }
         selectedSession?.invoke(ticket)
-        current
+        current to state.logoutGeneration
     }
     if (expected == null && (!publicOperation || operation == "auth.refresh")) throw ClientError("unauthenticated")
 
@@ -196,7 +199,10 @@ internal suspend fun invokeSession(
         throw failure
     }
     response.signedInCredentials(operation)?.let { replacement ->
-        if (!replace(store, used, replacement, response.status)) throw ClientError("unauthenticated")
+        val saved = if (operation == "auth.verify_email") state.mutex.withLock {
+            state.logoutGeneration == logoutGeneration && replace(store, used, replacement, response.status)
+        } else replace(store, used, replacement, response.status)
+        if (!saved) throw ClientError("unauthenticated")
     }
     if (operation == "auth.logout") clear(store, used, observation, response.status)
     return response

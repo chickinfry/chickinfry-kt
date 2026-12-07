@@ -432,6 +432,38 @@ class SessionTransportTest {
     }
 
     @Test
+    fun logoutRejectsAnInFlightVerificationWithAnEmptyStore(@TempDir directory: Path) = runBlocking {
+        for (useDevice in listOf(false, true)) {
+            val arrived = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val verified = credentials('a')
+            SessionPeer { exchange ->
+                assertEquals("/auth.verify_email", exchange.requestURI.path)
+                arrived.complete(Unit)
+                if (release.await(5, TimeUnit.SECONDS)) exchange.respond(wire(verified).toString())
+                else exchange.close()
+            }.use { peer ->
+                val store = if (useDevice) DeviceStore(peer.origin, "project", "local", directory.resolve("device"))
+                else MemoryStore(peer.origin)
+                val transport = HttpTransport(peer.origin).withSession(store)
+                try {
+                    val pending = async {
+                        assertFailsWith<ClientError> { transport.invokePublic("auth.verify_email", empty) { it } }
+                    }
+                    try {
+                        withTimeout(5000) { arrived.await() }
+                        assertEquals("unauthenticated", assertFailsWith<ClientError> {
+                            transport.invoke("auth.logout", empty) { it }
+                        }.code)
+                    } finally { release.countDown() }
+                    assertEquals("unauthenticated", withTimeout(5000) { pending.await() }.code)
+                    assertNull(store.read())
+                } finally { transport.close() }
+            }
+        }
+    }
+
+    @Test
     fun malformedCredentialsFailBeforeSending() = runBlocking {
         SessionPeer { it.respond("{}") }.use { peer ->
             val transport = HttpTransport(peer.origin)
