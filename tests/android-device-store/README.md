@@ -1,10 +1,10 @@
 # Android app-private storage check
 
-This opt-in test checks the storage refusal on an Android 14 (API 34) emulator.
-It calls a generated SDK against a synthetic loopback server. It checks that an
-app-owned `noBackupFilesDir` is refused before a network request or disk write,
-then exercises sign-in, read, and logout using a memory session. A fresh
-process with the loopback server removed must still refuse the protected read.
+This opt-in test uses an Android 14 (API 34) emulator and a synthetic loopback
+server. Independent app processes start and resume one pending signup using
+Android Keystore-protected app-private storage, reject an ambiguous signup,
+and remove pending attempts when signing out. The disconnected run checks
+that the signed-out app cannot use the previous attempt or session.
 
 Use a Kotlin CLI build that supports generating offline reads, JDK 27, Gradle
 9.8.1, Android SDK Platform 34, and Build Tools 37.0.0. Start a dedicated API 34

@@ -3,6 +3,10 @@ package com.chickinfry.conformance
 import com.chickinfry.*
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
@@ -17,7 +21,7 @@ private fun JsonObject.optionalObject(key: String): JsonObject = if (key in this
 private fun JsonObject.ref(key: String): String = validReference(string(key))
 
 internal class Driver(private val fixtures: Fixtures, private val references: References, private val output: OutputStream) {
-    private data class Client(val fixture: String, val transport: HttpTransport, val bridge: Bridge, val storeRef: String?, val origin: String = "")
+    private data class Client(val fixture: String, val transport: HttpTransport, val bridge: Bridge, val storeRef: String?, val origin: String = "", val deviceFile: Path? = null)
     private data class Barrier(val caseId: String, val point: String, val participants: Set<String>, val arrived: MutableSet<String> = hashSetOf())
     private data class ObservedCall(val caseId: String?, val events: MutableList<Pair<Long, CallEvent>> = mutableListOf(), var incomplete: Boolean = false)
     private data class Arrival(val barrierRef: String, val result: CompletableDeferred<JsonObject>)
@@ -129,7 +133,8 @@ internal class Driver(private val fixtures: Fixtures, private val references: Re
         required.forEach { if (it !is JsonPrimitive || !it.isString) invalidArgs() }
         protocol = if (JsonPrimitive(2) in versions) 2 else if (JsonPrimitive(1) in versions) 1
             else throw DriverFailure("protocol_mismatch")
-        val available = if (protocol == 2 && fixtures.supportsRealtime) capabilities + "realtime-v1" else capabilities
+        val available = (if (protocol == 2 && fixtures.supportsRealtime) capabilities + "realtime-v1" else capabilities) +
+            (if (fixtures.supportsSignupDevice && JsonPrimitive("signup.device") in required) listOf("signup.device") else emptyList())
         if (required.any { (it as JsonPrimitive).content !in available }) throw DriverFailure("unimplemented")
         handshaken = true
         return buildJsonObject {
@@ -162,7 +167,7 @@ internal class Driver(private val fixtures: Fixtures, private val references: Re
                 args.fields(common + setOf("clientRef", "fixture", "transport", "origin", "requestTimeoutMs"))
                 if (args.string("transport") != "plain" || args.string("fixture") != "plain") invalidArgs()
             } else {
-                args.fields(common + setOf("clientRef", "fixture", "origin", "requestTimeoutMs"), setOf("storeRef", "bearerRef"))
+                args.fields(common + setOf("clientRef", "fixture", "origin", "requestTimeoutMs"), setOf("storeRef", "bearerRef", "deviceDir"))
             }
             if ("storeRef" in args && "bearerRef" in args) invalidArgs()
             val ref = args.ref("clientRef")
@@ -183,8 +188,20 @@ internal class Driver(private val fixtures: Fixtures, private val references: Re
                     observation.raw(store.origin)
                     transport = transport.withSession(store)
                 }
+                val deviceDir = if ("deviceDir" in args) args.string("deviceDir") else null
+                val deviceFile = deviceDir?.let {
+                    val expected = Paths.get("").toRealPath().resolve("signup-device")
+                    if (deviceDir != expected.toString() || args.string("caseId") != "C-11" ||
+                        fixture != "requiredAuth" || storeRef != null || "bearerRef" in args) invalidArgs()
+                    val store = DeviceStore(args.string("origin"), "conformance", "default", expected)
+                    transport = transport.withSession(store)
+                    val owner = JsonArray(listOf(store.origin, "conformance", "default").map(::JsonPrimitive))
+                    val scope = MessageDigest.getInstance("SHA-256").digest(owner.toString().toByteArray(Charsets.UTF_8))
+                        .joinToString("") { byte -> "%02x".format(byte) }
+                    expected.resolve("$scope.json")
+                }
                 if ("bearerRef" in args) transport = transport.withBearer(references.get(args.ref("bearerRef")))
-                val client = Client(fixture, transport, fixtures.create(fixture, transport), storeRef, args.string("origin"))
+                val client = Client(fixture, transport, fixtures.create(fixture, transport), storeRef, args.string("origin"), deviceFile)
                 synchronized(lock) {
                     if (clients.putIfAbsent(ref, client) != null) { client.transport.close(); throw DriverFailure("protocol_violation") }
                 }
@@ -278,6 +295,25 @@ internal class Driver(private val fixtures: Fixtures, private val references: Re
             val replacement = references.record(args, store.origin)
             if (!store.compareAndSet(store.read(), replacement)) throw DriverFailure("driver_failed")
             JsonObject(state(args.ref("storeRef"), false) - "present")
+        }
+        "signup.store.read", "signup.store.expire" -> {
+            args.fields(common + setOf("clientRef"))
+            val file = client(args.ref("clientRef")).deviceFile ?: throw DriverFailure("invalid_reference")
+            if (args.string("caseId") != "C-11") invalidArgs()
+            withContext(Dispatchers.IO) {
+                val state = if (Files.exists(file)) {
+                    Json.parseToJsonElement(Files.readAllBytes(file).toString(Charsets.UTF_8)) as? JsonObject
+                } else null
+                val attempts = state?.get("attempts") as? JsonArray ?: JsonArray(emptyList())
+                if (command == "signup.store.expire") {
+                    if (state == null || attempts.size != 1) invalidArgs()
+                    val entry = attempts.single() as? JsonObject ?: invalidArgs()
+                    val expired = JsonObject(entry + ("startedAt" to JsonPrimitive(entry.long("startedAt") - 86_400_000L)))
+                    val updated = JsonObject(state + ("attempts" to JsonArray(listOf(expired))))
+                    Files.write(file, updated.toString().toByteArray(Charsets.UTF_8))
+                }
+                buildJsonObject { put("attempts", attempts.size) }
+            }
         }
         "session.store.read" -> {
             args.fields(common + setOf("storeRef", "includeTrace"))

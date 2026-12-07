@@ -114,19 +114,15 @@ readable session credential to revoke the server session.
 
 ### Android and other storage environments
 
-Persistent offline reads with `DeviceStore` are supported only on local POSIX
-JVM filesystems that meet its ownership, permissions, and file-operation
-requirements. Android app-private storage is outside this support scope. On
-the Android 14 emulator, attaching a store under `Context.noBackupFilesDir`
-returns `offline_storage_error` with reason `permission` before sign-in or
-any other network request. The app owns its private directory and Android
-manages the ancestors. [Emulator check](../tests/android-device-store/README.md)
+On JVM, `DeviceStore` uses a local POSIX directory protected by its owner and
+permission checks. On Android, bind it to the application's private
+`noBackupFilesDir` subtree. Android records use an app-scoped Android Keystore
+AES-GCM key, and the runtime rejects storage outside that private location.
 
-The SDK surfaces a storage error when it cannot attach a device store. Use
-`HttpTransport(origin).withSession(MemoryStore(origin))` for an online session
-without device persistence. Reads through that session have no cached result
-to restore after connectivity loss or process restart. A new process starts
-signed out and must sign in again before making protected calls.
+The Android emulator fixture exercises signup, restart, verification, and
+logout through the generated SDK. Use `MemoryStore(origin)` for an explicitly
+in-memory session. Such sessions and their associated attempts are lost when
+the process exits.
 
 ## Transport failures and timeout
 

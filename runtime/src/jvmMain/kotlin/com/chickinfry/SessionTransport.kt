@@ -94,6 +94,7 @@ internal suspend fun invokeSession(
     observation: SessionObservation?,
     callObservation: CallObservation?,
     selectedSession: ((DeviceSession?) -> Unit)?,
+    signupSelectionFence: String?,
     send: suspend (String, ByteArray, String?, (CallObservation.Exchange?) -> Unit) -> WireResponse,
 ): WireResponse {
     suspend fun selectedSend(token: String?, name: String = operation, body: ByteArray = bytes): WireResponse {
@@ -148,10 +149,14 @@ internal suspend fun invokeSession(
         localFailure?.let { throw it }
         return response
     }
-    val (expected, logoutGeneration) = state.mutex.withLock {
+    val (expected, logoutGeneration, verificationFence) = state.mutex.withLock {
         if (operation == "auth.logout") state.logoutGeneration++
         val device = store as? DeviceStore
-        val ticket = device?.session()
+        val verification = if (operation == "auth.verify_email" || signupSelectionFence != null) device?.verificationStart() else null
+        if (signupSelectionFence != null && verification?.second != signupSelectionFence) {
+            throw ClientError("invalid_argument")
+        }
+        val ticket = if (verification != null) verification.first else device?.session()
         val current = if (device == null) readSession(store) else ticket?.credentials
         if (current == null) {
             if (state.uncertainClear != null) throw ClientError("unauthenticated")
@@ -160,7 +165,7 @@ internal suspend fun invokeSession(
             state.uncertainClear = null
         }
         selectedSession?.invoke(ticket)
-        current to state.logoutGeneration
+        Triple(current, state.logoutGeneration, verification?.second)
     }
     if (expected == null && (!publicOperation || operation == "auth.refresh")) throw ClientError("unauthenticated")
 
@@ -200,7 +205,15 @@ internal suspend fun invokeSession(
     }
     response.signedInCredentials(operation)?.let { replacement ->
         val saved = if (operation == "auth.verify_email") state.mutex.withLock {
-            state.logoutGeneration == logoutGeneration && replace(store, used, replacement, response.status)
+            if (state.logoutGeneration != logoutGeneration) return@withLock false
+            if (store is DeviceStore) {
+                val target = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)) as JsonObject
+                store.replaceSession(
+                    used, replacement, verificationFence,
+                    verificationAttempt = (target["attempt"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                    verificationEmail = (target["email"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase(),
+                )
+            } else replace(store, used, replacement, response.status)
         } else replace(store, used, replacement, response.status)
         if (!saved) throw ClientError("unauthenticated")
     }

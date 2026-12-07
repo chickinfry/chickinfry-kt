@@ -2,6 +2,6 @@ services:
   probe:
     operations:
       read:
-        method: GET
+        method: POST
         output:
           value: {type: string}

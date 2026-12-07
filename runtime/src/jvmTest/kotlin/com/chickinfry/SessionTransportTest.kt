@@ -28,12 +28,140 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 class SessionTransportTest {
+    @Test
+    fun pendingSignupSurvivesReopenedStoreAndDoesNotPickTwoAttempts(@TempDir directory: Path) = runBlocking {
+        val first = "00000000-0000-4000-8000-000000000001"
+        val second = "00000000-0000-4000-8000-000000000002"
+        val signups = AtomicInteger()
+        SessionPeer { exchange ->
+            val attempt = if (signups.incrementAndGet() == 1) first else second
+            exchange.respond("""{"accepted":true,"attempt":"$attempt"}""")
+        }.use { peer ->
+            val root = directory.resolve("device")
+            suspend fun withTransport(action: suspend (HttpTransport) -> Unit) {
+                val transport = HttpTransport(peer.origin).withSession(DeviceStore(peer.origin, "project", "development", root))
+                try { action(transport) } finally { transport.close() }
+            }
+            val input = buildJsonObject {
+                put("email", "pending@example.test")
+                put("password", "synthetic")
+            }
+            withTransport { it.invokePublic("auth.signup", input) { json -> json } }
+            withTransport { assertTrue(it.managesSignupAttempts()) }
+            assertEquals(first, DeviceStore(peer.origin, "project", "development", root).pendingSignup())
+            withTransport { it.invokePublic("auth.signup", input) { json -> json } }
+            withTransport { reopened ->
+                assertEquals("invalid_argument", assertFailsWith<ClientError> {
+                    reopened.invokePublic("auth.send_verification_email", empty) { it }
+                }.code)
+                assertFailsWith<ClientError> { reopened.invoke("auth.logout", empty) { it } }
+            }
+            assertNull(DeviceStore(peer.origin, "project", "development", root).pendingSignup())
+            withTransport { it.invokePublic("auth.signup", input) { json -> json } }
+            val record = Files.list(root).use { paths -> paths.filter { it.toString().endsWith(".json") }.findFirst().get() }
+            val document = Json.parseToJsonElement(Files.readAllBytes(record).toString(Charsets.UTF_8)) as JsonObject
+            val attempts = document["attempts"] as JsonArray
+            val expired = (attempts.single() as JsonObject).toMutableMap()
+            expired["startedAt"] = JsonPrimitive(Instant.now().minusSeconds(86_400).toEpochMilli())
+            val edited = JsonObject(document + ("attempts" to JsonArray(listOf(JsonObject(expired)))))
+            Files.write(record, edited.toString().toByteArray(Charsets.UTF_8))
+            assertNull(DeviceStore(peer.origin, "project", "development", root).pendingSignup())
+            val cleaned = Json.parseToJsonElement(Files.readAllBytes(record).toString(Charsets.UTF_8)) as JsonObject
+            assertFalse(cleaned.containsKey("attempts"))
+            assertEquals(3, signups.get())
+        }
+    }
+
+    @Test
+    fun offlineReadUsesLatestExpiryAfterSameSessionRefresh(@TempDir directory: Path) = runBlocking {
+        val store = DeviceStore("https://example.test", "project", "development", directory.resolve("device"))
+        val initial = credentials('a').copy(expiresAt = "2001-01-01T00:00:00Z")
+        assertTrue(store.compareAndSet(null, initial))
+        val ticket = checkNotNull(store.session())
+        store.storeRead(ticket, "probe-key", empty)
+        val replacement = credentials('c').copy(
+            userId = initial.userId, sessionId = initial.sessionId,
+            expiresAt = "2099-01-01T00:00:00Z", refreshExpiresAt = "2099-02-01T00:00:00Z",
+        )
+        assertTrue(store.compareAndSet(initial, replacement))
+        val restored = store.restoreRead(ticket, "probe-key") { json, _ -> json }
+        assertEquals(empty, restored)
+    }
+
+    @Test
+    fun fullDeviceKeepsSuccessfulSignupInMemory(@TempDir directory: Path) = runBlocking {
+        val root = directory.resolve("device")
+        val store = DeviceStore("https://example.test", "project", "development", root)
+        val fence = store.signupFence()
+        val now = System.currentTimeMillis()
+        val last = "00000000-0000-4000-8000-000000000004"
+        for (index in 1..4) {
+            store.saveSignup(fence, "00000000-0000-4000-8000-00000000000$index", "pending@example.test", now)
+        }
+        assertNull(store.pendingSignup())
+        val record = Files.list(root).use { paths -> paths.filter { it.toString().endsWith(".json") }.findFirst().get() }
+        val document = Json.parseToJsonElement(Files.readAllBytes(record).toString(Charsets.UTF_8)) as JsonObject
+        val expired = (document["attempts"] as JsonArray).map { attempt ->
+            JsonObject((attempt as JsonObject) + ("startedAt" to JsonPrimitive(now - 86_400_000)))
+        }
+        Files.write(record, JsonObject(document + ("attempts" to JsonArray(expired))).toString().toByteArray(Charsets.UTF_8))
+        assertEquals(last, store.pendingSignup())
+        DeviceStore("https://example.test", "project", "development", root).logout {}
+        assertNull(store.pendingSignup())
+    }
+
+    @Test
+    fun signupVerificationClearsEmailFromDiskAndOverflow(@TempDir directory: Path) = runBlocking {
+        for (byEmail in listOf(false, true)) {
+            val root = directory.resolve("device-$byEmail")
+            val store = DeviceStore("https://example.test", "project", "development", root)
+            val fence = store.signupFence()
+            val email = "pending@example.test"
+            val now = System.currentTimeMillis()
+            for (index in 1..4) {
+                store.saveSignup(fence, "00000000-0000-4000-8000-00000000000$index", email, now)
+            }
+            val reopened = DeviceStore("https://example.test", "project", "development", root)
+            assertTrue(reopened.replaceSession(
+                null, credentials('a'), fence,
+                verificationAttempt = if (byEmail) null else "00000000-0000-4000-8000-000000000004",
+                verificationEmail = if (byEmail) email else null,
+            ))
+            assertNull(store.pendingSignup())
+            val record = Files.list(root).use { paths -> paths.filter { it.toString().endsWith(".json") }.findFirst().get() }
+            val document = Json.parseToJsonElement(Files.readAllBytes(record).toString(Charsets.UTF_8)) as JsonObject
+            assertFalse(document.containsKey("attempts"))
+        }
+    }
+
+    @Test
+    fun reopenedDeviceLogoutFencesSignupVerification(@TempDir directory: Path) = runBlocking {
+        fun openStore() = DeviceStore("https://example.test", "project", "development", directory.resolve("device"))
+        val store = openStore()
+        val (session, fence) = store.verificationStart()
+        assertNull(session)
+        openStore().logout {}
+        assertFalse(store.replaceSession(null, credentials('a'), fence))
+        assertNull(openStore().read())
+    }
+
+    @Test
+    fun clockRollbackDoesNotHideAnotherPendingSignup(@TempDir directory: Path) = runBlocking {
+        val store = DeviceStore("https://example.test", "project", "development", directory.resolve("device"))
+        val fence = store.signupFence()
+        val now = System.currentTimeMillis()
+        store.saveSignup(fence, "00000000-0000-4000-8000-000000000001", "one@example.test", now)
+        store.saveSignup(fence, "00000000-0000-4000-8000-000000000002", "two@example.test", now + 60_000)
+        assertNull(store.pendingSignup())
+    }
+
     @Test
     fun offlineReadHandlesHeaderEofButKeepsInvalidResponseFailure(@TempDir directory: Path) = runBlocking {
         val disconnect = AtomicBoolean()
@@ -447,8 +575,12 @@ class SessionTransportTest {
                 else MemoryStore(peer.origin)
                 val transport = HttpTransport(peer.origin).withSession(store)
                 try {
+                    val confirmation = buildJsonObject {
+                        put("email", "pending@example.test")
+                        put("code", "123456")
+                    }
                     val pending = async {
-                        assertFailsWith<ClientError> { transport.invokePublic("auth.verify_email", empty) { it } }
+                        assertFailsWith<ClientError> { transport.invokePublic("auth.verify_email", confirmation) { it } }
                     }
                     try {
                         withTimeout(5000) { arrived.await() }

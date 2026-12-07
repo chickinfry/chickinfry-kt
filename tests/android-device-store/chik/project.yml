@@ -2,5 +2,5 @@ project:
   name: android-device-store
 generation:
   server:
-    language: kotlin
+    language: typescript
   clients: [kotlin]

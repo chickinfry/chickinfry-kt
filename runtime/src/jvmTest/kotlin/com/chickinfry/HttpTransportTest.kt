@@ -520,11 +520,11 @@ class HttpTransportTest {
                     override fun callFailed(call: Call, ioe: IOException) { failed.countDown() }
                 }
             }.build()
-            val constructor = HttpTransport::class.java.declaredConstructors.single { it.parameterCount == 7 }
+            val constructor = HttpTransport::class.java.declaredConstructors.single { it.parameterCount == 8 }
                 .apply { isAccessible = true }
             val observer: (TransportEvent) -> Unit = events::add
             val transport = constructor.newInstance(peer.origin.toHttpUrl(), gatedClient, null,
-                observer, null, null, null) as HttpTransport
+                observer, null, null, null, null) as HttpTransport
             try {
                 val result = async { runCatching { transport.invoke("probe.echo", emptyInput) { it } } }
                 withContext(Dispatchers.IO) { assertTrue(entered.await(3, TimeUnit.SECONDS)) }
@@ -586,9 +586,9 @@ class HttpTransportTest {
                         override fun callFailed(call: Call, ioe: IOException) { failed.countDown() }
                     }
                 }.build() else client
-                val constructor = HttpTransport::class.java.declaredConstructors.single { it.parameterCount == 7 }
+                val constructor = HttpTransport::class.java.declaredConstructors.single { it.parameterCount == 8 }
                     .apply { isAccessible = true }
-                val transport = constructor.newInstance(peer.origin.toHttpUrl(), gatedClient, null, null, null, callbackGate, null) as HttpTransport
+                val transport = constructor.newInstance(peer.origin.toHttpUrl(), gatedClient, null, null, null, callbackGate, null, null) as HttpTransport
                 try {
                     val result = async(observation) { runCatching { transport.invoke("probe.echo", emptyInput) { it } } }
                     withContext(Dispatchers.IO) { assertTrue(entered.await(3, TimeUnit.SECONDS)) }

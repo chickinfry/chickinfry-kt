@@ -18,8 +18,17 @@ session = {
     "refresh_expires_at": "2030-01-01T00:00:00Z",
     "user_id": "0d136fc6-d495-476e-bb3f-9aab99b441e4",
     "session_id": "69603906-2d38-415d-9920-f874102551f6",
+    "email_verified": True,
 }
-expected = ["/auth.signin", "/probe.read", "/auth.logout"]
+expected = [
+    "/auth.signup", "/auth.send_verification_email", "/auth.verify_email",
+    "/probe.read", "/auth.signup", "/auth.signup", "/auth.logout",
+]
+attempts = [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002",
+    "00000000-0000-4000-8000-000000000003",
+]
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -27,9 +36,13 @@ class Peer(BaseHTTPRequestHandler):
         observed.append(self.path)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         bearer = self.headers.get("Authorization")
-        if self.path == "/auth.signin" and bearer is None and body == {
+        if self.path == "/auth.signup" and body == {
             "email": "fixture@example.test", "password": "fixture password"
         }:
+            output = {"accepted": True, "attempt": attempts[observed.count("/auth.signup") - 1]}
+        elif self.path == "/auth.send_verification_email" and body == {"attempt": attempts[0]}:
+            output = {"accepted": True}
+        elif self.path == "/auth.verify_email" and body == {"attempt": attempts[0], "code": "123456"}:
             output = session
         elif bearer == "Bearer " + session["access_token"] and body == {}:
             if self.path == "/probe.read":
@@ -81,13 +94,17 @@ def main():
             thread = threading.Thread(target=peer.serve_forever)
             thread.start()
             try:
-                online_pid = instrument("online", origin)
+                pids = []
+                for phase in ("signup", "resume", "start-two", "logout"):
+                    device("shell", "am", "force-stop", package)
+                    pids.append(instrument(phase, origin))
             finally:
                 peer.shutdown()
                 thread.join()
                 device("reverse", "--remove", endpoint)
         device("shell", "am", "force-stop", package)
-        if instrument("disconnected", origin) == online_pid or observed != expected:
+        pids.append(instrument("disconnected", origin))
+        if len(set(pids)) != len(pids) or observed != expected:
             raise RuntimeError(f"Invalid process or request observations: {observed}")
         print(f"Observed requests: {observed}")
     finally:

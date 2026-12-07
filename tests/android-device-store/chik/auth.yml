@@ -2,4 +2,6 @@ auth:
   methods: [email-password]
   origins: [https://example.test]
   email:
-    verification: off
+    verification: required
+    transport: custom
+    link_base: https://example.test

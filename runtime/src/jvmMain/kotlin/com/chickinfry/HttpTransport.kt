@@ -35,6 +35,8 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
@@ -97,7 +99,13 @@ class HttpTransport private constructor(
     private val sessionStore: SessionStore?,
     private val beforeResponse: (() -> Unit)? = null,
     private val bodyRead: ((Buffer, Buffer, Int) -> Unit)? = null,
+    private val signupProject: String? = null,
 ) : Transport {
+    private val signupStore: DeviceStore? by lazy {
+        val project = signupProject ?: return@lazy null
+        DeviceStore(origin.toString(), project, "default", androidNoBackupDirectory().resolve("chickinfry"))
+    }
+
     /**
      * Uses one timeout in milliseconds for the whole request; accepts 1 through 2,147,483,647.
      * A failed session refresh gets a separate cleanup period of the same duration so conditional
@@ -125,9 +133,20 @@ class HttpTransport private constructor(
         observer: (TransportEvent) -> Unit, beforeResponse: (() -> Unit)?,
         bodyRead: ((Buffer, Buffer, Int) -> Unit)? = null,
     ): HttpTransport =
-        HttpTransport(origin, client, bearer, observer, sessionStore, beforeResponse, bodyRead)
+        HttpTransport(origin, client, bearer, observer, sessionStore, beforeResponse, bodyRead, signupProject)
 
-    internal suspend fun realtimeSession(): SessionCredentials? = sessionStore?.let { readSession(it) }
+    @JvmSynthetic
+    fun configuredSignupDevice(project: String): HttpTransport {
+        if (!runningOnAndroid || sessionStore != null || bearer != null || project.isBlank()) return this
+        return HttpTransport(origin, client, bearer, observer, sessionStore, beforeResponse, bodyRead, project)
+    }
+
+    private val activeSessionStore: SessionStore? get() = sessionStore ?: signupStore
+
+    @JvmSynthetic
+    fun managesSignupAttempts(): Boolean = activeSessionStore is DeviceStore
+
+    internal suspend fun realtimeSession(): SessionCredentials? = activeSessionStore?.let { readSession(it) }
 
     internal fun realtimeSocket(address: String, listener: okhttp3.WebSocketListener): okhttp3.WebSocket =
         client.newWebSocket(Request.Builder().url(address).build(), listener)
@@ -150,7 +169,7 @@ class HttpTransport private constructor(
         operation: String, input: JsonObject, revision: String, publicOperation: Boolean,
         fields: ReadFields, decode: (JsonObject, ReadMetadata) -> T,
     ): T {
-        val device = sessionStore as? DeviceStore
+        val device = activeSessionStore as? DeviceStore
         var ticket: DeviceSession? = null
         var wire: JsonObject? = null
         val decodeOnline: (JsonObject) -> T = { value ->
@@ -183,25 +202,43 @@ class HttpTransport private constructor(
         try {
             sessionObservation?.point?.invoke(SessionPoint("sdk-entered", operation))
             if (!operationPattern.matches(operation)) throw ClientError("invalid_argument")
+            val activeStore = activeSessionStore
+            val signupDevice = activeStore as? DeviceStore
+            val selection = if (signupDevice != null && operation in setOf("auth.verify_email", "auth.send_verification_email") &&
+                "attempt" !in input && "email" !in input
+            ) signupDevice.pendingSignupSelection() else null
+            val request = if (selection == null) input else buildJsonObject {
+                input.forEach { (key, value) -> put(key, value) }
+                put("attempt", selection.first ?: throw ClientError("invalid_argument"))
+            }
+            val signupFence = if (operation == "auth.signup") signupDevice?.signupFence() else null
+            val signupStarted = System.currentTimeMillis()
             val bytes = try {
-                input.toString().toByteArray(Charsets.UTF_8)
+                request.toString().toByteArray(Charsets.UTF_8)
             } catch (_: SerializationException) {
                 throw ClientError("invalid_argument")
             }
             if (bytes.size > MAX_REQUEST_BYTES) throw ClientError("resource_exhausted")
             var output: Result<T>? = null
             fun validate(name: String, response: WireResponse) {
-                if (sessionStore != null) {
+                if (activeStore != null) {
                     if (name == "auth.refresh") response.credentials() else response.signedInCredentials(name)
                 }
                 if (name == operation) output = Result.success(response.decode(decode))
             }
-            val result = sessionStore?.let { store ->
-                invokeSession(store, operation, publicOperation, bytes, client.callTimeoutMillis.toLong(), sessionObservation, callObservation, selectedSession) {
+            val result = activeStore?.let { store ->
+                invokeSession(store, operation, publicOperation, bytes, client.callTimeoutMillis.toLong(), sessionObservation, callObservation, selectedSession,
+                    signupSelectionFence = selection?.second) {
                         name, body, token, exchange -> send(name, body, token, callObservation, exchange) { validate(name, it) }
                 }
             } ?: send(operation, bytes, bearer, callObservation) { validate(operation, it) }
-            return if (output != null) output.getOrThrow() else result.decode(decode)
+            val decoded = if (output != null) output.getOrThrow() else result.decode(decode)
+            if (signupFence != null) {
+                val id = (result.json["attempt"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val email = (input["email"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (id != null && email != null) signupDevice?.saveSignup(signupFence, id, email.trim().lowercase(), signupStarted)
+            }
+            return decoded
         } finally { callObservation?.completed() }
     }
 

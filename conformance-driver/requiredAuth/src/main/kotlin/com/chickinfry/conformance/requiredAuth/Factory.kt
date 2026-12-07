@@ -43,6 +43,11 @@ private class TypedBridge(private val client: Client) : Bridge {
                 put("user_id", output.userId); put("session_id", output.sessionId); put("email_verified", output.emailVerified)
             }
         }
+        "auth.logout" -> {
+            input.fields(emptySet())
+            val output = client.auth.logout(AuthLogoutInput())
+            buildJsonObject { put("status", output.status) }
+        }
         "auth.signin" -> {
             input.fields(setOf("email", "password"))
             val output = client.auth.signin(AuthSigninInput(email = input.string("email"), password = input.string("password")))

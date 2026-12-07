@@ -40,6 +40,7 @@ internal class Fixtures(paths: Map<String, List<Path>>) : Closeable {
         providers.single()
     }
     val supportsRealtime: Boolean get() = factories["plain"]?.supportsRealtime == true
+    val supportsSignupDevice: Boolean get() = "requiredAuth" in factories
     fun create(fixture: String, transport: Transport): Bridge =
         (factories[fixture] ?: throw DriverFailure("unimplemented")).create(transport)
     override fun close() { loaders.values.forEach { it.close() } }
