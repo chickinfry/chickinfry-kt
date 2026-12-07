@@ -339,6 +339,17 @@ class DriverTest {
     }
 
     @Test fun toolErrorsAndMissingCapabilitiesRemainHonest() = runBlocking {
+        Harness(Fixtures(emptyMap())).use { harness ->
+            harness.send(buildJsonObject {
+                put("id", "c:handshake"); put("command", "handshake"); put("args", buildJsonObject {
+                    put("protocolVersions", buildJsonArray { add(2) })
+                    put("runId", "test")
+                    put("requiredCapabilities", buildJsonArray { add("realtime-v1") })
+                    put("target", buildJsonObject { put("language", "kotlin"); put("role", "sdk"); put("environment", "jvm") })
+                })
+            })
+            assertEquals("unimplemented", assertIs<JsonObject>(harness.read()["error"]).string("code"))
+        }
         Harness(fixtures()).use { harness ->
             harness.handshake()
             harness.request("c:bad", "client.call", buildJsonObject { put("clientRef", "unknown"); put("operation", "probe.list"); put("input", buildJsonObject {}) })

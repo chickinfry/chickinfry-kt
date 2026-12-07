@@ -149,7 +149,7 @@ private class RealtimeContext(context: Context) : Context(context) {
     val realtime = Realtime(requestId)
 }
 
-private val realtimeProbe = Application({ it == "probe.publish" }, authorizeRealtime = { _, channel -> channel == "orders" }) { context, input ->
+private val realtimeProbe = Application({ it == "probe.publish" }) { context, input ->
     RealtimeContext(context).realtime.publish("orders", input)
     buildJsonObject { put("published", "yes") }
 }
@@ -157,7 +157,3 @@ private val realtimeProbe = Application({ it == "probe.publish" }, authorizeReal
 @JsExport
 fun realtimeRequest(rid: Double, body: String): Promise<JsString> =
     realtimeProbe.handle(rid, "POST", "/probe.publish", "application/json", "", body, body.length)
-
-@JsExport
-fun realtimeAuthorize(rid: Double, body: String): Promise<JsString> =
-    realtimeProbe.handleRealtimeAuthorize(rid, body)

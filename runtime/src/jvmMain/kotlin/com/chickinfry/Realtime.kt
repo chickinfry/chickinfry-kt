@@ -33,12 +33,11 @@ interface RealtimeSubscription {
 }
 
 class RealtimeClient internal constructor(private val transport: Transport) {
-    suspend fun subscribe(channel: String, options: SubscribeOptions = SubscribeOptions()): RealtimeSubscription {
-        if (channel.isEmpty() || channel.toByteArray().size > 128 || channel.any { it.code < 32 || it.code == 127 } ||
-            channel.toByteArray().toString(Charsets.UTF_8) != channel) {
-            throw ClientError("invalid_argument")
-        }
-        val subscription = Subscription(transport, channel, options.onGap, currentCoroutineContext()[RealtimeProbe])
+    suspend fun subscribe(
+        options: SubscribeOptions = SubscribeOptions(),
+        open: suspend () -> JsonObject,
+    ): RealtimeSubscription {
+        val subscription = Subscription(transport, open, options.onGap, currentCoroutineContext()[RealtimeProbe])
         return subscription.start()
     }
 }
@@ -77,7 +76,7 @@ internal fun realtimeEndpoint(value: String): String {
 
 private class Subscription(
     private val transport: Transport,
-    private val channel: String,
+    private val open: suspend () -> JsonObject,
     private val onGap: (suspend (RealtimeGap) -> Unit)?,
     private val probe: RealtimeProbe?,
 ) : RealtimeSubscription {
@@ -93,6 +92,7 @@ private class Subscription(
         var connection: Connection? = null
     }
     private class Incoming(val cursor: String, val payload: JsonElement)
+    private class Grant(val channel: String, val address: String, val renew: Boolean)
 
     // Observer callbacks and coroutine transitions share one short lock.
     private val lock = Any()
@@ -102,6 +102,7 @@ private class Subscription(
     private val consumed = AtomicBoolean()
     private val queue = ArrayDeque<Incoming>()
     private val subscription = UUID.randomUUID().toString()
+    private var channel = ""
     private var connection: Connection? = null
     private var recovery: Recovery? = null
     private var deadline: Job? = null
@@ -128,7 +129,6 @@ private class Subscription(
             }
             budget()
             worker = scope.launch { runConnections() }
-            if (transport is HttpTransport) scope.launch { renewSession(transport) }
         }
         return try {
             ready.await()
@@ -349,6 +349,7 @@ private class Subscription(
                 if (code == null || !errorCode.matches(code)) return stop(ClientError("internal"))
                 stop(ClientError(when (code) {
                     "unauthorized_channel" -> "permission_denied"
+                    "unauthenticated" -> "unauthenticated"
                     "already_subscribed" -> "internal"
                     "too_many_channels" -> "resource_exhausted"
                     "replay_failed", "realtime_unavailable" -> "unavailable"
@@ -388,13 +389,19 @@ private class Subscription(
 
     private suspend fun runConnections() {
         while (currentCoroutineContext().isActive) {
-            val address = try {
-                transport.invoke("realtime.ticket", buildJsonObject {}) { response ->
-                    val ticket = response.text("ticket")
-                    val endpoint = response.text("endpoint")
-                    if (ticket == null || !uuid.matches(ticket) || endpoint == null) throw ClientError("internal")
-                    (probe?.endpoint?.invoke(endpoint) ?: realtimeEndpoint(endpoint)) + "?ticket=" + ticket
-                }
+            val grant = try {
+                val response = open()
+                val ticket = response.text("ticket") ?: throw ClientError("internal")
+                val endpoint = response.text("endpoint") ?: throw ClientError("internal")
+                val authorizedChannel = response.text("channel") ?: throw ClientError("internal")
+                val channelBytes = authorizedChannel.toByteArray()
+                if (!uuid.matches(ticket) || channelBytes.isEmpty() || channelBytes.size > 128 ||
+                    channelBytes.toString(Charsets.UTF_8) != authorizedChannel ||
+                    authorizedChannel.any { it.code < 32 || it.code == 127 }) throw ClientError("internal")
+                val address = probe?.endpoint?.invoke(endpoint) ?: realtimeEndpoint(endpoint)
+                val renew = transport is HttpTransport &&
+                    synchronized(lock) { renewalWatchers == 0 } && transport.realtimeSession() != null
+                Grant(authorizedChannel, address + "?ticket=" + ticket, renew)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -411,14 +418,23 @@ private class Subscription(
             }
             val current = synchronized(lock) {
                 if (!active) return
+                if (channel.isNotEmpty() && channel != grant.channel) {
+                    stop(ClientError("data_loss"))
+                    return
+                }
+                channel = grant.channel
+                if (grant.renew && transport is HttpTransport) {
+                    renewalWatchers = 1
+                    scope.launch { renewSession(transport) }
+                }
                 connectionsStarted++
                 val current = Connection()
                 connection = current
                 recovery?.takeIf { it.complete }?.connection = current
                 try {
                     val listener = listener(current)
-                    current.socket = if (transport is HttpTransport) transport.realtimeSocket(address, listener)
-                    else sockets.newWebSocket(Request.Builder().url(address).build(), listener)
+                    current.socket = if (transport is HttpTransport) transport.realtimeSocket(grant.address, listener)
+                    else sockets.newWebSocket(Request.Builder().url(grant.address).build(), listener)
                 } catch (_: IllegalArgumentException) {
                     stop(ClientError("internal"))
                     return
@@ -434,8 +450,6 @@ private class Subscription(
         delay(synchronized(lock) { backoff.also { backoff = (it * 2).coerceAtMost(5_000) } })
 
     private suspend fun renewSession(transport: HttpTransport) {
-        if (!transport.hasRealtimeSession) return
-        synchronized(lock) { if (!active) return; renewalWatchers = 1 }
         try {
             while (currentCoroutineContext().isActive) {
                 val previous = transport.realtimeSession() ?: throw ClientError("unauthenticated")

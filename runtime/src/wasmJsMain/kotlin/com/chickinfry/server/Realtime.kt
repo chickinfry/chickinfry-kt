@@ -12,12 +12,12 @@ import kotlin.js.toJsString
 private external fun hostRealtime(text: JsString): Promise<JsString>
 
 // Values JSON cannot carry stop here, so nothing the host frame cannot represent is ever sent.
-@JsFun("""(rid, channel, payload) => JSON.stringify({rid, op: "publish", input: {channel, payload}}, (_, value) => {
+@JsFun("""(rid, op, input) => JSON.stringify({rid, op, input}, (_, value) => {
     if (value === undefined || typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint' ||
         (typeof value === 'number' && !Number.isFinite(value))) throw new TypeError('Invalid realtime payload.');
     return value;
 })""")
-private external fun realtimeFrame(rid: Double, channel: JsString, payload: JsonObject): JsString
+private external fun realtimeFrame(rid: Double, op: JsString, input: JsonObject): JsString
 
 // One word per outcome keeps the reply shape check in a single place: "ok", "unavailable",
 // "<status>:<code>" for a public rejection, or "bad" for anything else.
@@ -49,9 +49,16 @@ class Realtime(private val requestId: Double) {
      * keep their public code and status, an unbound host port is service_unavailable, and an
      * unconfirmed outcome is realtime_publish_outcome_unknown.
      */
-    suspend fun publish(channel: String, payload: JsonObject) {
+    suspend fun publish(channel: String, payload: JsonObject) = call("publish", buildJsonObject {
+        put("channel", channel)
+        put("payload", payload)
+    })
+
+    suspend fun disconnect(userId: String) = call("disconnect", buildJsonObject { put("userId", userId) })
+
+    private suspend fun call(operation: String, input: JsonObject) {
         val frame = try {
-            realtimeFrame(requestId, channel.toJsString(), payload).toString()
+            realtimeFrame(requestId, operation.toJsString(), input).toString()
         } catch (_: Throwable) {
             throw OperationError("operation_failed", 500)
         }

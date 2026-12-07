@@ -129,7 +129,7 @@ internal class Driver(private val fixtures: Fixtures, private val references: Re
         required.forEach { if (it !is JsonPrimitive || !it.isString) invalidArgs() }
         protocol = if (JsonPrimitive(2) in versions) 2 else if (JsonPrimitive(1) in versions) 1
             else throw DriverFailure("protocol_mismatch")
-        val available = if (protocol == 2) capabilities + "realtime-v1" else capabilities
+        val available = if (protocol == 2 && fixtures.supportsRealtime) capabilities + "realtime-v1" else capabilities
         if (required.any { (it as JsonPrimitive).content !in available }) throw DriverFailure("unimplemented")
         handshaken = true
         return buildJsonObject {

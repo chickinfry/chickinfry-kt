@@ -10,13 +10,14 @@ import java.util.ServiceLoader
 import kotlinx.serialization.json.*
 
 interface BridgeFactory {
+    val supportsRealtime: Boolean get() = false
     fun create(transport: Transport): Bridge
 }
 
 interface Bridge {
     suspend fun call(operation: String, input: JsonObject): JsonObject
 
-    suspend fun subscribe(channel: String, options: SubscribeOptions): RealtimeSubscription =
+    suspend fun subscribe(options: SubscribeOptions): RealtimeSubscription =
         throw DriverFailure("unimplemented")
 }
 
@@ -38,6 +39,7 @@ internal class Fixtures(paths: Map<String, List<Path>>) : Closeable {
         }
         providers.single()
     }
+    val supportsRealtime: Boolean get() = factories["plain"]?.supportsRealtime == true
     fun create(fixture: String, transport: Transport): Bridge =
         (factories[fixture] ?: throw DriverFailure("unimplemented")).create(transport)
     override fun close() { loaders.values.forEach { it.close() } }

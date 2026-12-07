@@ -53,8 +53,7 @@ internal class RealtimeTrial {
     fun start(args: JsonObject, bridge: Bridge, origin: String) {
         val mode = args.string("onGap")
         val handler = args.string("eventHandler")
-        val channel = args.string("channel")
-        if (args.string("transport") != "plain" || mode !in setOf("hold", "absent", "fail", "cause") ||
+        if (args.string("channel") != "orders" || args.string("transport") != "plain" || mode !in setOf("hold", "absent", "fail", "cause") ||
             handler !in setOf("normal", "hold-a") || !origin.startsWith("http://127.0.0.1:")) invalidArgs()
         val probe = RealtimeProbe(
             endpoint = {
@@ -110,7 +109,7 @@ internal class RealtimeTrial {
                             synchronized(lock) { increment("callbackCompletions") }
                         } finally { synchronized(lock) { callbacks-- } }
                     }
-                    val result = bridge.subscribe(channel, options)
+                    val result = bridge.subscribe(options)
                     synchronized(lock) { subscription = result; mark("subscribed") }
                     phase = "events"
                     result.events.collect { event ->

@@ -38,12 +38,14 @@ private suspend fun publishWith(reply: String, payload: JsonObject = buildJsonOb
 
 class RealtimeTest {
     @Test
-    fun publishSendsOneFrameAndAcceptsConfirmation(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
+    fun sendsRequestScopedFramesAndAcceptsConfirmation(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
         installRealtimeMock("{}".toJsString())
         try {
-            Realtime(7.0).publish("orders", buildJsonObject { put("id", "A") })
+            val realtime = Realtime(7.0)
+            realtime.publish("orders", buildJsonObject { put("id", "A") })
+            realtime.disconnect("user-1")
             assertEquals(
-                """["{\"rid\":7,\"op\":\"publish\",\"input\":{\"channel\":\"orders\",\"payload\":{\"id\":\"A\"}}}"]""",
+                """["{\"rid\":7,\"op\":\"publish\",\"input\":{\"channel\":\"orders\",\"payload\":{\"id\":\"A\"}}}","{\"rid\":7,\"op\":\"disconnect\",\"input\":{\"userId\":\"user-1\"}}"]""",
                 recordedFrames().toString(),
             )
         } finally {
@@ -105,25 +107,8 @@ class RealtimeTest {
     }
 
     @Test
-    fun authorizeAnswersOnlyTheApplicationDecision(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
-        val app = Application({ true }, authorizeRealtime = { context, channel ->
-            channel == "orders" && context.request.headers["origin"] == null
-        }) { _, input -> input }
-        assertEquals("""{"status":200,"body":{"allowed":true}}""", app.handleRealtimeAuthorize(1.0, """{"channel":"orders"}""").await().toString())
-        assertEquals("""{"status":200,"body":{"allowed":false}}""", app.handleRealtimeAuthorize(1.0, """{"channel":"other"}""").await().toString())
-        val failing = Application({ true }, authorizeRealtime = { _, _ -> error("private detail") }) { _, input -> input }
-        assertEquals("""{"status":200,"body":{"allowed":false}}""", failing.handleRealtimeAuthorize(1.0, """{"channel":"orders"}""").await().toString())
-        val missing = Application({ true }) { _, input -> input }
-        assertEquals("""{"status":200,"body":{"allowed":false}}""", missing.handleRealtimeAuthorize(1.0, """{"channel":"orders"}""").await().toString())
-        for (body in listOf("{}", """{"channel":1}""", """{"channel":"orders","extra":true}""", "[]", "nope")) {
-            assertEquals("""{"status":400,"body":{"error":"invalid_input"}}""", app.handleRealtimeAuthorize(1.0, body).await().toString(), body)
-        }
-        "passed".toJsString()
-    }
-
-    @Test
     fun authorizeIsNotReachableThroughTheOperationPath(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
-        val app = Application({ it == "orders.list" }, authorizeRealtime = { _, _ -> true }) { _, input -> input }
+        val app = Application({ it == "orders.list" }) { _, input -> input }
         assertEquals(
             """{"status":404,"body":{"error":"not_found"}}""",
             app.handle(1.0, "POST", "/realtime.authorize", "application/json", "", """{"channel":"orders"}""", 20).await().toString(),

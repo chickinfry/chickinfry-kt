@@ -1,7 +1,5 @@
 package com.chickinfry.conformance.plain
 
-import com.chickinfry.RealtimeClient
-import com.chickinfry.RealtimeSubscription
 import com.chickinfry.SubscribeOptions
 import com.chickinfry.Transport
 import com.chickinfry.client.*
@@ -9,16 +7,12 @@ import com.chickinfry.conformance.*
 import kotlinx.serialization.json.*
 
 class Factory : BridgeFactory {
+    override val supportsRealtime: Boolean get() = realtimeFixture
     override fun create(transport: Transport): Bridge = TypedBridge(createClient(transport))
 }
 
 private class TypedBridge(private val client: Client) : Bridge {
-    override suspend fun subscribe(channel: String, options: SubscribeOptions): RealtimeSubscription {
-        // The protocol-1 plain fixture has no declared realtime property.
-        val realtime = try { client.javaClass.getMethod("getRealtime").invoke(client) as RealtimeClient }
-        catch (_: ReflectiveOperationException) { throw DriverFailure("unimplemented") }
-        return realtime.subscribe(channel, options)
-    }
+    override suspend fun subscribe(options: SubscribeOptions) = client.subscribeForTrial(options)
 
     override suspend fun call(operation: String, input: JsonObject): JsonObject = when (operation) {
         "probe.echo" -> {
