@@ -27,7 +27,7 @@ if (sdk != null) {
             val lines = diagnostics.toString("UTF-8").lineSequence().toList()
             check(executionResult.get().exitValue == 1 && listOf("VerifyBoth.kt", "SendBoth.kt").all { name ->
                 listOf("attempt", "email").all { field ->
-                    lines.any { name in it && "No parameter with name '$field'" in it }
+                    lines.any { name in it && it.contains("error: no parameter with name '$field'", ignoreCase = true) }
                 }
             }) { "The generated SDK must reject both verification targets at compile time.\n$diagnostics" }
             logger.lifecycle("Both verification operations reject simultaneous targets at compile time.")
