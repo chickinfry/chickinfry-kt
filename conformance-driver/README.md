@@ -7,17 +7,19 @@ coroutines and JSON classes are defined once by the parent loader. Each child
 uses parent-first delegation and one fixed ServiceLoader provider. Operations
 are direct generated method calls, never reflective dispatch.
 
-Generate both fixtures with the product CLI first. Supply their generated Kotlin
+Generate the fixtures with the product CLI first. Supply their generated Kotlin
 module directories using `chickinfry.conformance.plainSdk` and
 `chickinfry.conformance.authSdk`. An optional
 `chickinfry.conformance.emptySessionSdk` path adds the C-12 SDK generated with
-required verification and a public `probe.list`. The property mapping is
+required verification and a public `probe.list`. Supply the C-11 SDK with
+`chickinfry.conformance.requiredAuthSdk`. The property mapping is
 centralized in `settings.gradle.kts`. Generated sources remain outside this repository.
 
 ```sh
 gradle --offline \
   -Pchickinfry.conformance.plainSdk=/absolute/plain/client/generated/kotlin \
   -Pchickinfry.conformance.authSdk=/absolute/auth/client/generated/kotlin \
+  -Pchickinfry.conformance.requiredAuthSdk=/absolute/required-auth/client/generated/kotlin \
   :runtime:jvmTest :conformance-driver:check :conformance-driver:distZip
 ```
 
@@ -145,3 +147,10 @@ python3 conformance-driver/src/test/python/pipe_test.py \
 
 The pipe script uses synthetic values only and prints counts, never payloads.
 The supplied scratch directory contains the unpacked test distribution.
+
+The `requiredAuth` fixture is selected only by the explicit `client.create` fixture
+signal and the optional `--required-auth-sdk` argument. Its typed bridge calls
+signup, resend, verification and sign-in through the generated SDK; pending signup
+state stays in the SDK. `:conformance-driver:check` also runs
+`:conformance-driver:requiredAuth:rejectBothTargets` when that SDK is supplied.
+The compiler must reject simultaneous attempt/email parameters for both operations.

@@ -20,10 +20,11 @@ include(":conformance-driver")
 val sdkProperties = mapOf(
     "plain" to "chickinfry.conformance.plainSdk",
     "auth" to "chickinfry.conformance.authSdk",
+    "requiredAuth" to "chickinfry.conformance.requiredAuthSdk",
     "emptySession" to "chickinfry.conformance.emptySessionSdk",
 )
 for ((fixture, property) in sdkProperties) {
-    if (fixture != "emptySession") include(":conformance-driver:$fixture")
+    if (fixture == "plain" || fixture == "auth") include(":conformance-driver:$fixture")
     providers.gradleProperty(property).orNull?.let { path ->
         include(":conformance-driver:$fixture", ":conformance-driver:${fixture}Sdk")
         project(":conformance-driver:${fixture}Sdk").projectDir = file(path)

@@ -8,13 +8,19 @@ import kotlinx.coroutines.runBlocking
 
 fun main(args: Array<String>) {
     val result = try {
-        if (args.size !in setOf(4, 6) || args[0] != "--plain-sdk" || args[2] != "--auth-sdk" ||
-            (args.size == 6 && args[4] != "--empty-session-sdk")) invalidArgs()
+        if (args.size !in setOf(4, 6, 8) || args[0] != "--plain-sdk" || args[2] != "--auth-sdk") invalidArgs()
         // SDK paths bind the generated build inputs; fixture JARs belong to this distribution.
         val inputs = buildMap {
             put("plain", Path.of(args[1]))
             put("auth", Path.of(args[3]))
-            if (args.size == 6) put("emptySession", Path.of(args[5]))
+            for (index in 4 until args.size step 2) {
+                val fixture = when (args[index]) {
+                    "--empty-session-sdk" -> "emptySession"
+                    "--required-auth-sdk" -> "requiredAuth"
+                    else -> invalidArgs()
+                }
+                if (put(fixture, Path.of(args[index + 1])) != null) invalidArgs()
+            }
         }
         if (inputs.values.any { !Files.isRegularFile(it.resolve("src/main/kotlin/com/chickinfry/client/Client.kt")) }) throw DriverFailure("driver_failed")
         val jar = Path.of(Bridge::class.java.protectionDomain.codeSource.location.toURI())

@@ -1,5 +1,7 @@
 package com.chickinfry.conformance
 
+import com.chickinfry.ClientError
+import com.chickinfry.OperationError
 import com.chickinfry.CallEvent
 import com.chickinfry.CallObservation
 import com.chickinfry.NetworkCounter
@@ -19,9 +21,61 @@ import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
 class DriverTest {
-    private fun fixtures(): Fixtures = Fixtures(listOf("plain", "auth").associateWith { fixture ->
+    private fun fixtures(): Fixtures = Fixtures(listOf("plain", "auth", "emptySession", "requiredAuth").filter { System.getProperty("fixture.$it") != null }.associateWith { fixture ->
         System.getProperty("fixture.$fixture").split(java.io.File.pathSeparator).map { Path.of(it) }
     })
+
+    @Test fun requiredSignupBridgeUsesSDKAndPreservesErrors() = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("fixture.requiredAuth") != null)
+        fixtures().use { fixtures ->
+            val calls = mutableListOf<String>()
+            var signups = 0
+            val transport = object : Transport {
+                override suspend fun <T> invoke(operation: String, input: JsonObject, decode: (JsonObject) -> T): T {
+                    calls += operation
+                    val output = when (operation) {
+                        "auth.signup" -> buildJsonObject { put("accepted", true); put("attempt", "synthetic-${++signups}") }
+                        "auth.send_verification_email" -> {
+                            assertTrue(input.keys == setOf("attempt") && input.string("attempt") == "synthetic-2")
+                            buildJsonObject { put("accepted", true) }
+                        }
+                        "auth.verify_email" -> {
+                            assertTrue(input.keys == setOf("attempt", "code") && input.string("attempt") == "synthetic-2")
+                            buildJsonObject {
+                                put("access_token", "synthetic-access"); put("refresh_token", "synthetic-refresh")
+                                put("expires_at", "2099-01-01T00:00:00Z"); put("refresh_expires_at", "2099-02-01T00:00:00Z")
+                                put("user_id", "user"); put("session_id", "session"); put("email_verified", true)
+                            }
+                        }
+                        "auth.signin" -> throw OperationError("invalid_credentials", 401)
+                        else -> error("Unexpected operation.")
+                    }
+                    return decode(output)
+                }
+            }
+            val bridge = fixtures.create("requiredAuth", transport)
+            val credentials = buildJsonObject { put("email", "person@example.test"); put("password", "synthetic-password") }
+            val first = bridge.call("auth.signup", credentials)
+            val second = bridge.call("auth.signup", credentials)
+            assertTrue(first["attempt"] != second["attempt"])
+            assertTrue((second["accepted"] as JsonPrimitive).boolean)
+            assertTrue((bridge.call("auth.send_verification_email", buildJsonObject {})["accepted"] as JsonPrimitive).boolean)
+            val verified = bridge.call("auth.verify_email", buildJsonObject { put("code", "123456") })
+            assertTrue((verified["email_verified"] as JsonPrimitive).boolean)
+            assertEquals(setOf("access_token", "refresh_token", "expires_at", "refresh_expires_at", "user_id", "session_id", "email_verified"), verified.keys)
+            val remote = assertFailsWith<OperationError> { bridge.call("auth.signin", credentials) }
+            assertEquals("invalid_credentials", remote.code)
+            assertEquals(401, remote.status)
+            val before = calls.size
+            val local = assertFailsWith<ClientError> {
+                bridge.call("auth.verify_email", buildJsonObject { put("attempt", "synthetic-1"); put("email", "person@example.test"); put("code", "123456") })
+            }
+            assertEquals("invalid_argument", local.code)
+            assertNull(local.status)
+            assertEquals(before, calls.size)
+        }
+        Unit
+    }
 
     @Test fun eofWaitsForRefreshWorkerBeforeClearingReferences() = runBlocking {
         fixtures().use { fixtures ->

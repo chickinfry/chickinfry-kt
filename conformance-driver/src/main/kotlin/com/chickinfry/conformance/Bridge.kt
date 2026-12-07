@@ -39,6 +39,6 @@ internal class Fixtures(paths: Map<String, List<Path>>) : Closeable {
         providers.single()
     }
     fun create(fixture: String, transport: Transport): Bridge =
-        (factories[fixture] ?: invalidArgs()).create(transport)
+        (factories[fixture] ?: throw DriverFailure("unimplemented")).create(transport)
     override fun close() { loaders.values.forEach { it.close() } }
 }

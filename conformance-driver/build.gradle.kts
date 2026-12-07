@@ -36,7 +36,7 @@ tasks.withType<KotlinJvmCompile>().configureEach {
     friendPaths.from(runtimeCompile.flatMap { it.destinationDirectory })
     friendPaths.from(project(":runtime").tasks.named<Jar>("jvmJar").flatMap { it.archiveFile })
 }
-for (fixture in listOf("plain", "auth", "emptySession")) {
+for (fixture in listOf("plain", "auth", "emptySession", "requiredAuth")) {
     if (findProject(":conformance-driver:$fixture") == null) continue
     evaluationDependsOn(":conformance-driver:$fixture")
     val bridge = project(":conformance-driver:$fixture")
@@ -63,4 +63,8 @@ tasks.matching { it.name in listOf("test", "distZip") }.configureEach {
             "Both generated fixture SDK paths must be supplied through the conformance Gradle properties."
         }
     }
+}
+
+if (findProject(":conformance-driver:requiredAuthSdk") != null) {
+    tasks.named("check") { dependsOn(":conformance-driver:requiredAuth:check") }
 }
