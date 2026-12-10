@@ -10,8 +10,23 @@ import kotlin.js.Promise
 import kotlin.js.toJsString
 import kotlin.test.*
 
-@JsFun("() => { globalThis.dbFrames = []; globalThis.dbFault = ''; globalThis.dbMissing = false; globalThis.dbQueryFault = ''; globalThis.dbRow = {id:'00000000-0000-0000-0000-000000000001', scope:'tenant', stamp:'2026-10-14 00:00:00.000001+00', day:'2024-02-29', count:7, note:null}; globalThis.__chik = {db: async bytes => { const frame = JSON.parse(new TextDecoder().decode(bytes)); globalThis.dbFrames.push(frame); let response = frame.op === 'begin' ? {lease:1} : frame.op === 'commit' || frame.op === 'rollback' ? {} : {rows:globalThis.dbMissing ? [] : [globalThis.dbRow]}; if (frame.op === 'commit' && globalThis.dbFault) response = {error:globalThis.dbFault}; if ((frame.op === 'query' || frame.op === 'exec') && globalThis.dbQueryFault) response = {error:globalThis.dbQueryFault}; return new TextEncoder().encode(JSON.stringify(response)); }}; }")
+@JsFun("() => { globalThis.dbFrames = []; globalThis.dbFault = ''; globalThis.dbMissing = false; globalThis.dbQueryFault = ''; globalThis.dbBegin = {lease:1}; globalThis.dbBeginRejection = ''; globalThis.dbRows = null; globalThis.dbRow = {id:'00000000-0000-0000-0000-000000000001', scope:'tenant', stamp:'2026-10-14 00:00:00.000001+00', day:'2024-02-29', count:7, note:null}; globalThis.__chik = {db: async bytes => { const frame = JSON.parse(new TextDecoder().decode(bytes)); globalThis.dbFrames.push(frame); let response = frame.op === 'begin' ? (frame.includeCapabilities === true && globalThis.dbBeginRejection ? {error:globalThis.dbBeginRejection} : globalThis.dbBegin) : frame.op === 'commit' || frame.op === 'rollback' ? {} : {rows:globalThis.dbRows ?? (globalThis.dbMissing ? [] : [globalThis.dbRow])}; if (frame.op === 'commit' && globalThis.dbFault) response = {error:globalThis.dbFault}; if ((frame.op === 'query' || frame.op === 'exec') && globalThis.dbQueryFault) response = {error:globalThis.dbQueryFault}; return new TextEncoder().encode(JSON.stringify(response)); }}; }")
 private external fun installDatabaseMock()
+
+@JsFun("(reply) => { globalThis.dbBegin = JSON.parse(reply); }")
+private external fun mockBegin(reply: JsString)
+
+@JsFun("(code) => { globalThis.dbBeginRejection = code; }")
+private external fun rejectCapabilityBegin(code: JsString)
+
+@JsFun("() => JSON.stringify(globalThis.dbFrames.filter(frame => frame.op === 'begin'))")
+private external fun beginFrames(): JsString
+
+@JsFun("() => JSON.stringify(globalThis.dbFrames.filter(frame => frame.op === 'rollback'))")
+private external fun rollbackFrames(): JsString
+
+@JsFun("(rows) => { globalThis.dbRows = JSON.parse(rows); }")
+private external fun mockRows(rows: JsString)
 
 @JsFun("(missing) => { globalThis.dbMissing = missing; }")
 private external fun mockMissing(missing: Boolean)
@@ -46,6 +61,116 @@ private val recordRow = mapOf("id" to recordKey["id"], "scope" to "tenant", "sta
 private const val selectedColumns = "\"id\", \"scope\", \"stamp\", \"day\", \"count\", \"note\""
 
 class DatabaseTest {
+    @Test
+    fun countAggregatesInTheDatabaseAndRejectsInexactResults(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
+        installDatabaseMock()
+        val repository = Repository(DatabaseConnection(17.0), table)
+        val count = Field<Int>(table.column("count"))
+        mockRows("[{\"count\":\"0\"}]".toJsString())
+        assertEquals(0L, repository.count())
+        assertEquals("select count(*)::text as count from \"records\"", lastSql().toString())
+        mockRows("[{\"count\":\"9007199254740991\"}]".toJsString())
+        assertEquals(9007199254740991L, repository.count(count.gt(2) and count.ne(5)))
+        assertEquals("select count(*)::text as count from \"records\" where (\"count\" > $1 and \"count\" <> $2)", lastSql().toString())
+        assertEquals("[2,5]", lastParameters().toString())
+        for (rows in listOf("[{\"count\":\"9007199254740992\"}]", "[{\"count\":\"-1\"}]", "[{\"count\":\"1.0\"}]", "[{\"count\":\"\"}]",
+            "[{\"count\":3}]", "[{\"count\":\"3\",\"extra\":1}]", "[]", "[{\"count\":\"1\"},{\"count\":\"1\"}]")) {
+            mockRows(rows.toJsString())
+            assertNull(assertFailsWith<DatabaseError> { repository.count() }.code, rows)
+        }
+        "passed".toJsString()
+    }
+
+    @Test
+    fun insertManyBindsOneStatementWithDefaultsAndParameterLimit(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
+        installDatabaseMock()
+        mockRows("[]".toJsString())
+        val repository = Repository(DatabaseConnection(17.0), table)
+        repository.insertMany(emptyList())
+        assertEquals("[]", frames().toString())
+        assertFailsWith<IllegalArgumentException> { repository.insertMany(listOf(recordInput, recordInput - "day")) }
+        assertFailsWith<IllegalStateException> { repository.insertMany(listOf(recordInput, recordInput + ("unknown" to 1))) }
+        assertFailsWith<IllegalArgumentException> { repository.insertMany(listOf(recordInput, recordInput + ("count" to null))) }
+        assertEquals("[]", frames().toString())
+        repository.insertMany(listOf(recordInput, recordInput - "note" + ("count" to 3)))
+        assertEquals("insert into \"records\" ($selectedColumns) values ($1, $2, $3, $4, default, $5), ($6, $7, $8, $9, $10, default)", lastSql().toString())
+        assertEquals("[\"00000000-0000-0000-0000-000000000001\",\"tenant\",\"2026-10-14T00:00:00.000001Z\",\"2024-02-29\",null," +
+            "\"00000000-0000-0000-0000-000000000001\",\"tenant\",\"2026-10-14T00:00:00.000001Z\",\"2024-02-29\",3]", lastParameters().toString())
+        val single = Repository(DatabaseConnection(17.0), TableDefinition("tags", listOf("name"), listOf(ColumnDefinition("name", ColumnKind.STRING))))
+        val before = frames().toString()
+        assertEquals("Batch insert exceeds the database parameter limit.", assertFailsWith<IllegalArgumentException> {
+            single.insertMany(List(65536) { mapOf("name" to "t$it") })
+        }.message)
+        assertEquals(before, frames().toString())
+        single.insertMany(List(65535) { mapOf("name" to "t$it") })
+        assertTrue(lastSql().toString().endsWith("($65535)"))
+        "passed".toJsString()
+    }
+
+    @Test
+    fun shareLocksRequireAnAdvertisingTransaction(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
+        installDatabaseMock()
+        val connection = DatabaseConnection(17.0)
+        val message = "This connection does not support shared read locks in an active transaction."
+        assertEquals(message, assertFailsWith<IllegalStateException> { Repository(connection, table).findById(recordKey, ReadLock.SHARE) }.message)
+        assertEquals("[]", frames().toString())
+        for (reply in listOf("{\"lease\":1}", "{\"lease\":1,\"supportsShareLock\":false}")) {
+            mockBegin(reply.toJsString())
+            connection.transaction { tx ->
+                val before = frames().toString()
+                assertEquals(message, assertFailsWith<IllegalStateException> { Repository(tx, table).findMany(FindMany(lock = ReadLock.SHARE)) }.message)
+                assertEquals(before, frames().toString())
+            }
+        }
+        mockBegin("{\"lease\":1,\"supportsShareLock\":true}".toJsString())
+        val count = Field<Int>(table.column("count"))
+        connection.transaction { tx ->
+            val repository = Repository(tx, table)
+            assertEquals(recordRow, repository.findById(recordKey, ReadLock.SHARE))
+            assertEquals("select $selectedColumns from \"records\" where \"scope\" = $1 and \"id\" = $2 for share", lastSql().toString())
+            repository.findMany(FindMany(where = count.gt(1), limit = 1, lock = ReadLock.SHARE))
+            assertEquals("select $selectedColumns from \"records\" where \"count\" > $1 limit $2 for share", lastSql().toString())
+            repository.findById(recordKey)
+            assertFalse(lastSql().toString().contains("for share"))
+        }
+        // A reply with a valid lease but an unusable shape must close the transaction the host opened.
+        for (reply in listOf("{\"lease\":1,\"supportsShareLock\":\"yes\"}", "{\"lease\":1,\"other\":true}")) {
+            installDatabaseMock()
+            mockBegin(reply.toJsString())
+            var calls = 0
+            assertNull(assertFailsWith<DatabaseError> { connection.transaction { calls++ } }.code)
+            assertEquals(0, calls)
+            assertEquals("[{\"rid\":17,\"op\":\"begin\",\"includeCapabilities\":true},{\"rid\":17,\"op\":\"rollback\",\"lease\":1}]", frames().toString())
+        }
+        "passed".toJsString()
+    }
+
+    @Test
+    fun capabilityBeginFallsBackOnlyForLegacyHostRejection(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
+        installDatabaseMock()
+        val connection = DatabaseConnection(17.0)
+        rejectCapabilityBegin("invalid_host_call".toJsString())
+        mockBegin("{\"lease\":1}".toJsString())
+        connection.transaction { tx ->
+            assertFailsWith<IllegalStateException> { Repository(tx, table).findById(recordKey, ReadLock.SHARE) }
+            Repository(tx, table).findById(recordKey)
+        }
+        assertEquals("[{\"rid\":17,\"op\":\"begin\",\"includeCapabilities\":true},{\"rid\":17,\"op\":\"begin\"}]", beginFrames().toString())
+        // A legacy reply must stay exactly {lease}; capability fields are trusted only when requested.
+        mockBegin("{\"lease\":1,\"supportsShareLock\":true}".toJsString())
+        assertNull(assertFailsWith<DatabaseError> { connection.transaction { } }.code)
+        assertEquals("[{\"rid\":17,\"op\":\"begin\",\"includeCapabilities\":true},{\"rid\":17,\"op\":\"begin\"}," +
+            "{\"rid\":17,\"op\":\"begin\",\"includeCapabilities\":true},{\"rid\":17,\"op\":\"begin\"}]", beginFrames().toString())
+        assertEquals("[{\"rid\":17,\"op\":\"rollback\",\"lease\":1}]", rollbackFrames().toString())
+        for (code in listOf("database_failed", "53300")) {
+            installDatabaseMock()
+            rejectCapabilityBegin(code.toJsString())
+            assertEquals(code.takeIf { it.length == 5 }, assertFailsWith<DatabaseError> { DatabaseConnection(17.0).transaction { } }.code)
+            assertEquals("[{\"rid\":17,\"op\":\"begin\",\"includeCapabilities\":true}]", beginFrames().toString())
+        }
+        "passed".toJsString()
+    }
+
     @Test
     fun missingUpdateReportsNotFound(): Promise<JsString> = GlobalScope.promise(Dispatchers.Default) {
         installDatabaseMock()

@@ -56,7 +56,9 @@ sealed class Filter {
     fun not(): Filter = Negate(this)
 }
 class Order internal constructor(internal val column: ColumnDefinition, internal val descending: Boolean)
-data class FindMany(val where: Filter? = null, val orderBy: List<Order> = emptyList(), val limit: Int? = null, val offset: Int? = null)
+/** A row lock held until the surrounding transaction ends. */
+enum class ReadLock { SHARE }
+data class FindMany(val where: Filter? = null, val orderBy: List<Order> = emptyList(), val limit: Int? = null, val offset: Int? = null, val lock: ReadLock? = null)
 
 // Keep concatenation on strings; generic collection formatting can retain GC array text functions.
 internal fun joinStrings(values: List<String>, separator: String): String = buildString {
@@ -79,6 +81,26 @@ class Repository(private val connection: DatabaseConnection, private val table: 
      */
     suspend fun upsert(row: Map<String, Any?>): Map<String, Any?> = insertRow(row, true)
 
+    /** Inserts every row in one statement without returning rows; omitted columns use their database defaults. */
+    suspend fun insertMany(rows: List<Map<String, Any?>>) {
+        if (rows.isEmpty()) return
+        connection.ensureActive()
+        val params = mutableListOf<Any?>()
+        val tuples = rows.map { values ->
+            require(table.columns.all { it.optional || values.containsKey(it.name) }) { "Missing required column" }
+            values.keys.forEach(table::column)
+            "(" + joinStrings(table.columns.map { column ->
+                if (!values.containsKey(column.name)) "default" else {
+                    // PostgreSQL's wire protocol limits one statement to 65535 bound values.
+                    require(params.size < 65535) { "Batch insert exceeds the database parameter limit." }
+                    params.add(validateValue(column, values[column.name]))
+                    "$${params.size}"
+                }
+            }, ", ") + ")"
+        }
+        connection.query("insert into $tableName ($selection) values ${joinStrings(tuples, ", ")}", params)
+    }
+
     private suspend fun insertRow(values: Map<String, Any?>, upsert: Boolean): Map<String, Any?> {
         connection.ensureActive()
         require(table.columns.all { it.optional || values.containsKey(it.name) }) { "Missing required column" }
@@ -96,13 +118,16 @@ class Repository(private val connection: DatabaseConnection, private val table: 
         return one("$sql returning $selection", params)
     }
 
-    suspend fun findById(key: Map<String, Any?>): Map<String, Any?>? {
+    /** Reads one row by its full primary key; [lock] requires a transaction whose connection supports it. */
+    suspend fun findById(key: Map<String, Any?>, lock: ReadLock? = null): Map<String, Any?>? {
+        val locking = lockClause(lock)
         val params = mutableListOf<Any?>()
         val where = keyPredicate(key, params)
-        return connection.query("select $selection from $tableName where $where", params).singleOrNull()?.let { decodeRow(it, table) }
+        return connection.query("select $selection from $tableName where $where$locking", params).singleOrNull()?.let { decodeRow(it, table) }
     }
 
     suspend fun findMany(options: FindMany = FindMany()): List<Map<String, Any?>> {
+        val locking = lockClause(options.lock)
         val params = mutableListOf<Any?>()
         val sql = buildString {
             append("select $selection from $tableName")
@@ -113,8 +138,22 @@ class Repository(private val connection: DatabaseConnection, private val table: 
             }, ", "))
             options.limit?.let { require(it >= 0); params.add(it); append(" limit $").append(params.size.toString()) }
             options.offset?.let { require(it >= 0); params.add(it); append(" offset $").append(params.size.toString()) }
+            append(locking)
         }
         return connection.query(sql, params).map { decodeRow(it, table) }
+    }
+
+    /** Counts matching rows in the database; the result is exact from 0 through 2^53 - 1. */
+    suspend fun count(where: Filter? = null): Long {
+        val params = mutableListOf<Any?>()
+        val condition = where?.let { " where " + predicate(it, params) } ?: ""
+        return decodeCount(connection.query("select count(*)::text as count from $tableName$condition", params))
+    }
+
+    private fun lockClause(lock: ReadLock?): String {
+        if (lock == null) return ""
+        connection.ensureShareLock()
+        return " for share"
     }
 
     /** Updates mutable values and returns the row; throws [DatabaseError] with code `not_found` on absence. */

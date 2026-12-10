@@ -31,6 +31,10 @@ private external fun databaseInteger(value: JsonObject, name: JsString): Double
 @JsFun("(value) => Number.isSafeInteger(value.lease) && value.lease > 0 ? value.lease : NaN")
 private external fun databaseLease(value: JsonObject): Double
 
+// A begin reply is {lease}, or {lease, supportsShareLock: boolean} when capabilities were requested.
+@JsFun("(value) => { const size = Object.keys(value).length; return size === 1 ? 0 : size === 2 && typeof value.supportsShareLock === 'boolean' ? (value.supportsShareLock ? 1 : 0) : -1; }")
+private external fun shareLockSupport(value: JsonObject): Int
+
 @JsFun("(value, name) => value[name] === null")
 private external fun databaseNull(value: JsonObject, name: JsString): Boolean
 
@@ -58,6 +62,7 @@ class DatabaseConnection private constructor(
     private val requestId: Double,
     private val lease: Long?,
     private val borrowed: Boolean = false,
+    private val supportsShareLock: Boolean = false,
 ) {
     internal companion object {
         fun borrowed(rid: Double, lease: Long) = DatabaseConnection(rid, lease, borrowed = true)
@@ -82,11 +87,19 @@ class DatabaseConnection private constructor(
         check(transactionState == TransactionState.ACTIVE) { "Transaction has ended" }
     }
 
-    private suspend fun call(op: String, query: String? = null, params: List<Any?> = emptyList()): JsonObject {
+    internal fun ensureShareLock() {
+        ensureActive()
+        check(lease != null && !borrowed && supportsShareLock) {
+            "This connection does not support shared read locks in an active transaction."
+        }
+    }
+
+    private suspend fun call(op: String, query: String? = null, params: List<Any?> = emptyList(), includeCapabilities: Boolean = false): JsonObject {
         ensureActive()
         val frame = buildString {
             append("{\"rid\":").append(requestId.toLong().toString()).append(",\"op\":").append(jsonValue(op))
             if (lease != null) append(",\"lease\":").append(lease.toString())
+            if (includeCapabilities) append(",\"includeCapabilities\":true")
             if (query != null) append(",\"sql\":").append(jsonValue(query)).append(",\"params\":[")
                 .append(joinStrings(params.map(::jsonValue), ",")).append("]")
             append("}")
@@ -117,10 +130,23 @@ class DatabaseConnection private constructor(
         check(lease == null && !transactionRunning) { "Nested transactions are not supported" }
         transactionRunning = true
         try {
-            val response = call("begin")
+            var negotiated = true
+            val response = try { call("begin", includeCapabilities = true) } catch (error: DatabaseError) {
+                // Hosts that predate capability negotiation reject the extra field before opening a transaction.
+                if (error.classification != "invalid_host_call") throw error
+                negotiated = false
+                call("begin")
+            }
             val id = databaseLease(response)
-            if (fieldCount(response) != 1 || id.isNaN() || id <= 0) throw DatabaseError("database_failed")
-            val connection = DatabaseConnection(requestId, id.toLong())
+            if (id.isNaN() || id <= 0) throw DatabaseError("database_failed")
+            val shareLock = shareLockSupport(response)
+            val connection = DatabaseConnection(requestId, id.toLong(), supportsShareLock = shareLock == 1)
+            if (shareLock < 0 || (!negotiated && fieldCount(response) != 1)) {
+                // The host already opened this transaction, so an unusable reply must still close it.
+                try { connection.call("rollback") } catch (_: Throwable) { }
+                finally { connection.transactionState = TransactionState.ROLLED_BACK }
+                throw DatabaseError("database_failed")
+            }
             val value = try { work(connection) } catch (error: Throwable) {
                 try { connection.call("rollback") } catch (_: Throwable) { }
                 finally { connection.transactionState = TransactionState.ROLLED_BACK }
@@ -149,6 +175,15 @@ internal fun jsonValue(value: Any?): String = when (value) {
         value.toString()
     }
     else -> error("Unsupported database value")
+}
+
+// Every runtime language represents counts exactly up to 2^53 - 1, so larger counts are rejected.
+internal fun decodeCount(rows: List<JsonObject>): Long {
+    val row = rows.singleOrNull()?.takeIf { fieldCount(it) == 1 }
+    val text = row?.let { databaseString(it, "count".toJsString())?.toString() }
+    val count = text?.takeIf { it.length in 1..16 && it.all { char -> char in '0'..'9' } }?.toLong()
+    if (count == null || count > 9007199254740991L) throw DatabaseError("database_failed")
+    return count
 }
 
 internal fun decodeRow(row: JsonObject, table: TableDefinition): Map<String, Any?> {
